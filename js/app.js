@@ -79,6 +79,7 @@ const cState = {
 
 const sState = {
   thumb: null, photoData: null, takenAt: null, takenSource: 'now',
+  photos: [], autoIndex: 0, autoTotal: 0,
   items: [], nextId: 1,
   autoBusy: false, autoStatus: null,
   replaceId: null,
@@ -128,8 +129,10 @@ function makeThumb(img, maxSide = 360, quality = 0.55) {
   return c.toDataURL('image/jpeg', quality);
 }
 
-// 자동 인식용 사진: 긴 변 1024px · JPEG 0.8 → 보통 100~350KB (Edge Function 1MB 제한 안)
-function makeRecogDataUrl(img, maxSide = 1024, quality = 0.8) {
+// 자동 인식용 사진: 긴 변 2400px · JPEG 0.90 (v2.2) → 병·박스 라벨의 작은 포장 숫자(30C/90C 등)까지 읽도록 고해상도
+//  · 작은 사진은 확대하지 않는다(Math.min(1, ...)). Edge Function 사진 한도 4MB 안에서 전송됨.
+//  · 미리보기 썸네일(makeThumb 360px/0.55)은 그대로 가볍게 유지.
+function makeRecogDataUrl(img, maxSide = 2400, quality = 0.90) {
   const w = img.naturalWidth, h = img.naturalHeight;
   const s = Math.min(1, maxSide / Math.max(w, h));
   const cw = Math.max(1, Math.round(w * s)), ch = Math.max(1, Math.round(h * s));
@@ -461,10 +464,34 @@ function parsePack(specText) {
 
 function guessUnit(specText) {
   const s = String(specText || '');
-  if (s.includes('캡슐')) return '캡슐';
+  if (s.includes('캡슐') || s.includes('캡') || /\d\s*C\b/i.test(s)) return '캡슐';
   if (s.includes('포')) return '포';
   if (s.includes('mL') || s.includes('ml') || s.includes('시럽')) return 'mL';
   return '정';
+}
+
+// 겹침 의심 판정 키: 보험코드 + 규격 (보험코드가 없으면 정규화한 약품명 + 규격)
+function normSpecKey(spec) {
+  let t = String(spec || '').toLowerCase().replace(/\s+/g, '');
+  t = t.replace(/(\d+)(캡슐|캡|c)(?=$|[\/·(])/g, '$1c');
+  t = t.replace(/(\d+)(정|t)(?=$|[\/·(])/g, '$1t');
+  return t;
+}
+function overlapKeyOf(it) {
+  const code = String((it.drug && it.drug.code) || '').trim();
+  const spec = normSpecKey(it.specText);
+  if (code) return `code:${code}|${spec}`;
+  const name = String((it.drug && it.drug.name) || '').toLowerCase().replace(/\s+/g, '');
+  return `name:${name}|${spec}`;
+}
+// 다른 사진에서 같은 약(보험코드+규격 / 약품명+규격)이 또 나왔는지 다시 계산
+function refreshAllOverlaps() {
+  for (const it of sState.items) {
+    if (!it.photoId || it.overlapKept) continue;
+    const key = overlapKeyOf(it);
+    const other = sState.items.find((x) => x.id !== it.id && x.photoId && x.photoId !== it.photoId && !x.overlapKept && overlapKeyOf(x) === key);
+    it.overlapWith = other ? other.id : null;
+  }
 }
 
 function addShelfItem(drug) {
@@ -479,6 +506,8 @@ function addShelfItem(drug) {
     zeroState: null,
     auto: false, confidence: null, openBox: false, unmatched: false, visibleCount: null,
     note: '',
+    photoId: null, photoNo: null, takenAt: null, takenSource: null, thumb: null,
+    overlapWith: null, overlapKept: false,
   });
   renderShelfItems();
 }
@@ -539,6 +568,8 @@ function buildShelfItemCard(it) {
   const card = el('div', 'item-card');
   card.dataset.id = String(it.id);
   const c = itemComputed(it);
+  const overlapTarget = it.overlapWith != null ? sState.items.find((x) => x.id === it.overlapWith) : null;
+  if (overlapTarget) card.classList.add('has-overlap');
 
   // 머리글
   const head = el('div', 'item-head');
@@ -548,11 +579,12 @@ function buildShelfItemCard(it) {
   if (it.auto && it.visibleCount) subParts.push(`앞줄 보이는 개수 ${it.visibleCount}개`);
   title.append(el('div', 'item-sub', subParts.join(' · ')));
 
-  if (it.auto || it.unmatched || it.openBox) {
+  if (it.auto || it.unmatched || it.openBox || overlapTarget) {
     const badges = el('div', 'item-badges');
     if (it.auto) badges.append(el('span', 'item-badge auto', `자동 인식 ${Math.round((it.confidence ?? 0.5) * 100)}%`));
     if (it.auto && (it.confidence ?? 1) < 0.6) badges.append(el('span', 'item-badge warn', '확인 필요'));
     if (it.openBox) badges.append(el('span', 'item-badge openbox', '열린 박스'));
+    if (overlapTarget) badges.append(el('span', 'item-badge overlap', '겹침 의심'));
     if (it.unmatched) {
       badges.append(el('span', 'item-badge danger', '약품 확인 필요'));
       const rep = el('button', 'link-btn item-replace-btn', '약품 바꾸기');
@@ -572,6 +604,44 @@ function buildShelfItemCard(it) {
   del.setAttribute('aria-label', `${it.drug.name} 품목 빼기`);
   head.append(del);
   card.append(head);
+
+  // 규격 — 접힌 칸 밖에 바로 노출 (아보다트 30C vs 90C처럼 같은 약의 다른 규격을 한눈에 보고 1탭으로 고침)
+  const specRow = el('div', 'item-spec-row card-spec');
+  const specId = `spec_${it.id}`;
+  const specLabel = el('label', '', '규격');
+  specLabel.htmlFor = specId;
+  const specInput = el('input', 'spec-input');
+  specInput.type = 'text';
+  specInput.id = specId;
+  specInput.value = it.specText;
+  specInput.placeholder = '예: 30C, 90C, 100정/병';
+  specInput.autocomplete = 'off';
+  specInput.setAttribute('aria-label', `${it.drug.name} 포장 규격`);
+  specRow.append(specLabel, specInput);
+  card.append(specRow);
+
+  // 겹침 의심 — 다른 사진에 같은 약(보험코드+규격)이 또 나온 경우: 조용히 합치지 않고 선택하게 함
+  if (overlapTarget) {
+    const ob = el('div', 'overlap-box');
+    const tname = `${overlapTarget.drug.name}${overlapTarget.specText ? ' · ' + overlapTarget.specText : ''}`;
+    ob.append(el('div', 'overlap-text', `사진 ${overlapTarget.photoNo || '?'}의 「${tname}」과(와) 겹쳐 보여요.`));
+    const btns = el('div', 'overlap-actions');
+    const mergeBtn = el('button', 'overlap-btn merge', '합산');
+    mergeBtn.type = 'button';
+    mergeBtn.dataset.action = 'overlap-merge';
+    mergeBtn.dataset.id = String(it.id);
+    const dropBtn = el('button', 'overlap-btn drop', '제외');
+    dropBtn.type = 'button';
+    dropBtn.dataset.action = 'overlap-drop';
+    dropBtn.dataset.id = String(it.id);
+    const keepBtn = el('button', 'overlap-btn keep', '그대로 두기');
+    keepBtn.type = 'button';
+    keepBtn.dataset.action = 'overlap-keep';
+    keepBtn.dataset.id = String(it.id);
+    btns.append(mergeBtn, dropBtn, keepBtn);
+    ob.append(btns);
+    card.append(ob);
+  }
 
   if (it.note) card.append(el('div', 'item-note', it.note));
 
@@ -648,25 +718,12 @@ function buildShelfItemCard(it) {
   openRow.append(openLabel, openWrap);
   card.append(openRow);
 
-  // 부가 입력(규격 · ATC 카세트 리필 메모)은 접어서 숨김
+  // 부가 입력(ATC 카세트 리필 메모)은 접어서 숨김 — 규격은 위 카드에 바로 노출
   const extra = document.createElement('details');
   extra.className = 'item-extra';
-  const summary = el('summary', '', '＋ 규격 · 카세트 메모 (선택)');
+  const summary = el('summary', '', '＋ ATC 카세트 리필 메모 (선택)');
   extra.append(summary);
   const extraBody = el('div', 'item-extra-body');
-
-  const specRow = el('div', 'item-spec-row');
-  const specId = `spec_${it.id}`;
-  const specLabel = el('label', '', '규격');
-  specLabel.htmlFor = specId;
-  const specInput = el('input', 'spec-input');
-  specInput.type = 'text';
-  specInput.id = specId;
-  specInput.value = it.specText;
-  specInput.placeholder = '예: 100정/병';
-  specInput.autocomplete = 'off';
-  specRow.append(specLabel, specInput);
-  extraBody.append(specRow);
 
   const zeroRow = el('div', 'zero-row');
   zeroRow.append(el('div', 'zero-label', 'ATC 카세트 리필 메모'));
@@ -720,6 +777,33 @@ function onShelfItemsClick(ev) {
   if (action === 'item-del') {
     sState.items = sState.items.filter((x) => x.id !== id);
     if (sState.replaceId === id) sState.replaceId = null;
+    sState.items.forEach((x) => { if (x.overlapWith === id) x.overlapWith = null; });
+    renderShelfItems();
+    return;
+  }
+  if (action === 'overlap-drop') {
+    // 겹침 의심 항목을 이번 재고장에서 제외
+    sState.items = sState.items.filter((x) => x.id !== id);
+    sState.items.forEach((x) => { if (x.overlapWith === id) x.overlapWith = null; });
+    renderShelfItems();
+    return;
+  }
+  if (action === 'overlap-merge') {
+    // 앞 사진의 같은 항목에 보이는 개수를 합산하고 이 카드는 뺌
+    const target = it.overlapWith != null ? getItem(it.overlapWith) : null;
+    if (!target) { it.overlapWith = null; renderShelfItems(); return; }
+    target.w = Math.min(20, Math.max(1, target.w + it.w));
+    target.openBox = target.openBox || it.openBox;
+    target.visibleCount = target.w;
+    sState.items = sState.items.filter((x) => x.id !== id);
+    sState.items.forEach((x) => { if (x.overlapWith === id) x.overlapWith = target.id; });
+    renderShelfItems();
+    return;
+  }
+  if (action === 'overlap-keep') {
+    // 같은 약이지만 다른 칸 등 별도 항목으로 그대로 둠
+    it.overlapKept = true;
+    it.overlapWith = null;
     renderShelfItems();
     return;
   }
@@ -777,6 +861,19 @@ function onShelfItemsInput(ev) {
   }
 }
 
+function onShelfItemsChange(ev) {
+  const t = ev.target;
+  if (!t || !t.classList.contains('spec-input')) return;
+  const card = t.closest('.item-card');
+  if (!card) return;
+  const it = getItem(Number(card.dataset.id));
+  if (!it) return;
+  // 규격을 고쳤으면 겹침 판정을 다시 한다 (예: 30C ↔ 90C 로 나누면 겹침 해제)
+  it.overlapKept = false;
+  refreshAllOverlaps();
+  renderShelfItems();
+}
+
 function updateReplaceBar() {
   const bar = $('#shelfReplaceBar');
   if (!bar) return;
@@ -810,21 +907,32 @@ function updateAutoButton() {
   const hint = $('#shelfAutoHint');
   if (!btn) return;
   const ready = isAnalyzeReady();
-  const hasPhoto = !!sState.photoData;
+  const photos = sState.photos || [];
+  const pending = photos.filter((p) => !p.done);
+  const hasPhoto = photos.length > 0 || !!sState.photoData;
+  const total = photos.length;
+  const multi = total > 1;
+  const doneAll = photos.length > 0 && pending.length === 0;
 
   if (sState.autoBusy) {
     btn.disabled = true;
     btn.textContent = '';
     const sp = el('span', 'spinner spinner-light');
     sp.setAttribute('aria-hidden', 'true');
-    btn.append(sp, document.createTextNode(' 사진에서 약품 찾는 중…'));
+    const label = multi && sState.autoIndex
+      ? ` 사진 ${sState.autoIndex}/${sState.autoTotal || total} 인식 중…`
+      : ' 사진에서 약품 찾는 중…';
+    btn.append(sp, document.createTextNode(label));
     hint.hidden = true;
     return;
   }
   btn.textContent = '';
   const icon = el('span', 'auto-icon', '✨');
   icon.setAttribute('aria-hidden', 'true');
-  btn.append(icon, document.createTextNode(' 사진에서 자동 인식'));
+  let btnLabel = ' 사진에서 자동 인식';
+  if (multi && doneAll) btnLabel = ` 사진 ${total}장 인식 완료`;
+  else if (multi && pending.length > 1) btnLabel = ` 사진 ${pending.length}장에서 자동 인식`;
+  btn.append(icon, document.createTextNode(btnLabel));
 
   if (!ready) {
     btn.disabled = true;
@@ -834,16 +942,21 @@ function updateAutoButton() {
     btn.disabled = true;
     hint.textContent = '약장 사진을 먼저 찍으면 사진 속 약품을 한 번에 찾아 드려요.';
     hint.hidden = false;
+  } else if (doneAll) {
+    btn.disabled = true;
+    hint.hidden = true;
   } else {
     btn.disabled = false;
     hint.hidden = true;
   }
 }
 
-function applyRecognizedItems(items) {
+function applyRecognizedItems(items, opts = {}) {
+  const photo = opts.photo || null;
   let matchedCount = 0;
   let unmatchedCount = 0;
   let added = 0;
+  let overlapCount = 0;
   for (const it of items) {
     const name = String((it && it.drug_name) || '').trim();
     if (name.length < 2) continue;
@@ -867,8 +980,9 @@ function applyRecognizedItems(items) {
     if (it.has_open_box) noteBits.push('열린 박스');
     if (it.note) noteBits.push(String(it.note).slice(0, 60));
     if (unmatched) noteBits.push('약품 수동 확인 필요');
+    if (photo && opts.multi && opts.photoNo) noteBits.push(`사진 ${opts.photoNo}`);
 
-    sState.items.push({
+    const newItem = {
       id: sState.nextId++,
       drug,
       specText,
@@ -882,11 +996,29 @@ function applyRecognizedItems(items) {
       unmatched,
       visibleCount: visible,
       note: noteBits.join(' · '),
-    });
+      photoId: photo ? photo.id : null,
+      photoNo: photo ? (opts.photoNo || photo.idx + 1) : null,
+      takenAt: photo ? photo.takenAt : null,
+      takenSource: photo ? photo.takenSource : null,
+      thumb: photo ? photo.thumb : null,
+      overlapWith: null,
+      overlapKept: false,
+    };
+    sState.items.push(newItem);
     added++;
+
+    // 겹침 의심: 같은 배치(저장 전 품목)의 “다른 사진”에서 같은 보험코드+규격(없으면 이름+규격)이 또 나온 경우
+    if (photo) {
+      const key = overlapKeyOf(newItem);
+      const other = sState.items.find((x) => x.id !== newItem.id && x.photoId && x.photoId !== photo.id && !x.overlapKept && overlapKeyOf(x) === key);
+      if (other) {
+        newItem.overlapWith = other.id;
+        overlapCount++;
+      }
+    }
   }
   renderShelfItems();
-  return { added, matchedCount, unmatchedCount };
+  return { added, matchedCount, unmatchedCount, overlapCount };
 }
 
 async function runShelfAutoRecognize() {
@@ -895,69 +1027,182 @@ async function runShelfAutoRecognize() {
     showToast(autoNotReadyMessage());
     return;
   }
-  if (!sState.photoData) {
+  // 단일 사진 호환: photos 가 비어 있으면 현재 photoData 로 1장 배치를 만든다
+  if (!sState.photos.length && sState.photoData) {
+    sState.photos = [{
+      id: 'ph_single', idx: 0, thumb: sState.thumb, photoData: sState.photoData,
+      takenAt: sState.takenAt, takenSource: sState.takenSource, done: false,
+    }];
+  }
+  const total = sState.photos.length;
+  if (!total) {
     showToast('먼저 약장 사진을 찍어 주세요.');
     return;
   }
+  const multi = total > 1;
   sState.autoBusy = true;
-  setAutoStatus('사진에서 약품을 찾는 중… (보통 5~15초)', 'busy');
+  sState.autoTotal = total;
+  sState.autoIndex = 1;
+  setAutoStatus(multi ? `사진 1/${total} 인식 중… (보통 5~15초)` : '사진에서 약품을 찾는 중… (보통 5~15초)', 'busy');
   updateAutoButton();
+  const sum = { added: 0, matched: 0, unmatched: 0, overlaps: 0, okPhotos: 0, failedPhotos: 0, errors: [] };
   try {
     await ensureDrugsLoaded();
-    const res = await analyzeShelfPhoto({
-      image: sState.photoData,
-      area: ($('#shelfArea').value || '').trim(),
-    });
-    const items = (res && Array.isArray(res.items)) ? res.items : [];
-    if (!items.length) {
+    const area = ($('#shelfArea').value || '').trim();
+    for (let i = 0; i < total; i++) {
+      const ph = sState.photos[i];
+      if (ph.done) continue;
+      sState.autoIndex = i + 1;
+      if (multi) setAutoStatus(`사진 ${i + 1}/${total} 인식 중… (보통 5~15초)`, 'busy');
+      updateAutoButton();
+      try {
+        // 여러 장은 1장씩 순차로(동시 호출 없음) — Gemini 한도·429를 피한다
+        const res = await analyzeShelfPhoto({ image: ph.photoData, area });
+        const items = (res && Array.isArray(res.items)) ? res.items : [];
+        const r = applyRecognizedItems(items, { photo: ph, photoNo: i + 1, multi });
+        if (r.added > 0) {
+          sum.added += r.added;
+          sum.matched += r.matchedCount;
+          sum.unmatched += r.unmatchedCount;
+          sum.overlaps += r.overlapCount;
+          sum.okPhotos++;
+          ph.done = true;
+          ph.photoData = null; // 인식이 끝난 사진의 전송본은 메모리에서 비움 (썸네일·EXIF 시각은 유지)
+        }
+      } catch (err) {
+        sum.failedPhotos++;
+        sum.errors.push(`사진 ${i + 1}: ${(err && err.message) ? err.message : '자동 인식에 실패했어요.'}`);
+      }
+      if (multi) renderShelfPhotos();
+    }
+
+    const unmatched = sum.unmatched;
+    const overlaps = sum.overlaps;
+    const failed = sum.failedPhotos;
+    if (!multi) {
+      // 단일 사진: 기존 안내 문구 유지
+      if (sum.added === 0) {
+        if (failed > 0) setAutoStatus(sum.errors[0], 'error');
+        else setAutoStatus('사진에서 약을 찾지 못했어요. 약이 잘 보이게 다시 찍어 보세요.', 'warn');
+        return;
+      }
+      setAutoStatus(
+        `${sum.added}품목을 찾았어요${unmatched ? ` · ${unmatched}품목은 약품 확인 필요` : ''}. 가려진 곳만 고쳐 주세요.`,
+        unmatched ? 'warn' : 'ok',
+      );
+      showToast(`사진에서 ${sum.added}품목을 한 번에 찾았어요`, 3000);
+      return;
+    }
+    if (sum.added === 0 && failed > 0) {
+      setAutoStatus(sum.errors[0] || '자동 인식에 실패했어요. 잠시 후 다시 시도해 주세요.', 'error');
+      return;
+    }
+    if (sum.added === 0) {
       setAutoStatus('사진에서 약을 찾지 못했어요. 약이 잘 보이게 다시 찍어 보세요.', 'warn');
       return;
     }
-    const r = applyRecognizedItems(items);
-    if (!r.added) {
-      setAutoStatus('사진에서 약을 찾지 못했어요. 약이 잘 보이게 다시 찍어 보세요.', 'warn');
-      return;
-    }
-    setAutoStatus(
-      `${r.added}품목을 찾았어요${r.unmatchedCount ? ` · ${r.unmatchedCount}품목은 약품 확인 필요` : ''}. 가려진 곳만 고쳐 주세요.`,
-      r.unmatchedCount ? 'warn' : 'ok',
-    );
-    showToast(`사진에서 ${r.added}품목을 한 번에 찾았어요`, 3000);
+    const bits = [`${sum.okPhotos}/${total}장에서 ${sum.added}품목을 찾았어요`];
+    if (unmatched) bits.push(`${unmatched}품목은 약품 확인 필요`);
+    if (overlaps) bits.push(`겹침 의심 ${overlaps}건`);
+    if (failed) bits.push(`사진 ${failed}장 실패`);
+    setAutoStatus(`${bits.join(' · ')}. 가려진 곳만 고쳐 주세요.`, (unmatched || overlaps || failed) ? 'warn' : 'ok');
+    showToast(`사진 ${sum.okPhotos}장에서 ${sum.added}품목을 찾았어요`, 3000);
   } catch (err) {
     setAutoStatus((err && err.message) ? err.message : '자동 인식에 실패했어요. 잠시 후 다시 시도해 주세요.', 'error');
   } finally {
     sState.autoBusy = false;
+    sState.autoIndex = 0;
+    sState.autoTotal = 0;
     updateAutoButton();
   }
 }
 
-async function handleShelfFile(file) {
-  if (!file) return;
-  let loaded;
-  try {
-    loaded = await loadImageFromFile(file);
-  } catch (_) {
+function fmtClock(v) {
+  const d = toDate(v);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function renderShelfPhotos() {
+  const photos = sState.photos || [];
+  const strip = $('#shelfPhotoStrip');
+  if (!photos.length) {
+    $('#shelfPhotoImg').removeAttribute('src');
+    if (strip) { strip.hidden = true; strip.textContent = ''; }
+    return;
+  }
+  const single = photos.length === 1;
+  $('#shelfPhotoImg').src = photos[0].thumb || '';
+  if (single) {
+    $('#shelfPhotoTime').textContent =
+      `촬영 시각 ${fmtTime(photos[0].takenAt)} · ${photos[0].takenSource === 'exif' ? '사진 정보(EXIF)' : '지금 시각'}`;
+    if (strip) { strip.hidden = true; strip.textContent = ''; }
+    return;
+  }
+  if (strip) {
+    strip.hidden = false;
+    strip.textContent = '';
+    photos.forEach((ph, i) => {
+      const cell = el('div', 'photo-thumb-cell' + (ph.done ? ' is-done' : ''));
+      const im = el('img', 'photo-thumb');
+      im.src = ph.thumb || '';
+      im.alt = `약장 사진 ${i + 1}`;
+      cell.append(im);
+      cell.append(el('span', 'photo-thumb-time', `${i + 1} · ${fmtClock(ph.takenAt)}${ph.done ? ' ✓' : ''}`));
+      strip.append(cell);
+    });
+  }
+  const times = photos.map((p) => fmtClock(p.takenAt)).join(' · ');
+  const allExif = photos.every((p) => p.takenSource === 'exif');
+  const anyExif = photos.some((p) => p.takenSource === 'exif');
+  $('#shelfPhotoTime').textContent =
+    `사진 ${photos.length}장 · 촬영 시각 ${times}${allExif ? ' · 사진 정보(EXIF)' : anyExif ? ' · 일부 지금 시각' : ' · 지금 시각'}`;
+}
+
+async function handleShelfFiles(fileList) {
+  const files = Array.from(fileList || []).filter(Boolean);
+  if (!files.length) return;
+  const photos = [];
+  const stamp = Date.now();
+  let failedLoad = 0;
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    let loaded;
+    try {
+      loaded = await loadImageFromFile(file);
+    } catch (_) {
+      failedLoad++;
+      continue;
+    }
+    // 사진마다 자기 EXIF 촬영 시각을 따로 보관 (여러 장이면 사진별로 기록)
+    const info = await getPhotoTime(file);
+    let thumb = null;
+    let photoData = null;
+    try { thumb = makeThumb(loaded.img); } catch (_) { thumb = null; }
+    try { photoData = makeRecogDataUrl(loaded.img); } catch (_) { photoData = null; }
+    URL.revokeObjectURL(loaded.url);
+    photos.push({
+      id: `ph_${stamp}_${i}`,
+      idx: i,
+      thumb,
+      photoData,
+      takenAt: info.takenAt,
+      takenSource: info.source,
+      done: false,
+    });
+  }
+  if (!photos.length) {
     showToast('사진을 열지 못했어요. 다른 사진으로 다시 해 주세요.');
     return;
   }
-  const info = await getPhotoTime(file);
-  try {
-    sState.thumb = makeThumb(loaded.img);
-  } catch (_) {
-    sState.thumb = null;
-  }
-  try {
-    sState.photoData = makeRecogDataUrl(loaded.img);
-  } catch (_) {
-    sState.photoData = null;
-  }
-  URL.revokeObjectURL(loaded.url);
-  sState.takenAt = info.takenAt;
-  sState.takenSource = info.source;
+  if (failedLoad > 0) showToast(`사진 ${failedLoad}장은 열지 못했어요`);
+  sState.photos = photos;
+  // 첫 사진은 기존 단일 사진 상태에도 그대로 반영
+  sState.thumb = photos[0].thumb;
+  sState.photoData = photos[0].photoData;
+  sState.takenAt = photos[0].takenAt;
+  sState.takenSource = photos[0].takenSource;
   setAutoStatus(null);
-  $('#shelfPhotoImg').src = sState.thumb || '';
-  $('#shelfPhotoTime').textContent =
-    `촬영 시각 ${fmtTime(sState.takenAt)} · ${info.source === 'exif' ? '사진 정보(EXIF)' : '지금 시각'}`;
+  renderShelfPhotos();
   $('#shelfPhotoBox').hidden = false;
   $('#shelfPhotoActions').hidden = true;
   updateAutoButton();
@@ -968,7 +1213,10 @@ function clearShelfPhoto() {
   sState.photoData = null;
   sState.takenAt = null;
   sState.takenSource = 'now';
+  sState.photos = [];
   setAutoStatus(null);
+  const strip = $('#shelfPhotoStrip');
+  if (strip) { strip.hidden = true; strip.textContent = ''; }
   $('#shelfPhotoImg').removeAttribute('src');
   $('#shelfPhotoBox').hidden = true;
   $('#shelfPhotoActions').hidden = false;
@@ -991,6 +1239,8 @@ function resetShelfFlow() {
   sState.nextId = 1;
   sState.replaceId = null;
   sState.autoBusy = false;
+  sState.autoIndex = 0;
+  sState.autoTotal = 0;
   clearShelfPhoto();
   $('#shelfArea').value = '';
   $('#shelfNote').value = '';
@@ -1005,18 +1255,34 @@ async function saveShelfRecords() {
   if (sState.items.length === 0) { showToast('품목을 먼저 추가해 주세요.'); return; }
   const now = new Date();
   const savedAt = now.toISOString();
-  const takenAt = sState.takenAt ? toDate(sState.takenAt).toISOString() : savedAt;
+  const fallbackTakenAt = sState.takenAt ? toDate(sState.takenAt).toISOString() : savedAt;
   const area = ($('#shelfArea').value || '').trim();
   const userMemo = ($('#shelfNote').value || '').trim();
   const staff = (($('#shelfStaffInput') && $('#shelfStaffInput').value) || getStaff() || '').trim().slice(0, 20);
   if (staff) setStaff(staff);
-  const groupId = `g_${now.getTime()}_${Math.random().toString(36).slice(2, 6)}`;
+  // 사진별로 그룹·썸네일·EXIF 촬영 시각을 따로 기록 (여러 장 배치)
+  const groupIdByPhoto = new Map();
+  const thumbUsed = new Set();
+  let groupSeq = 0;
   let saved = 0;
   let pending = 0;
   for (let i = 0; i < sState.items.length; i++) {
     const it = sState.items[i];
     const c = itemComputed(it);
     const note = [it.note, userMemo].filter(Boolean).join(' · ').slice(0, 300);
+    const photoKey = it.photoId || 'manual';
+    let groupId = groupIdByPhoto.get(photoKey);
+    if (!groupId) {
+      groupId = `g_${now.getTime()}_${groupSeq++}_${Math.random().toString(36).slice(2, 6)}`;
+      groupIdByPhoto.set(photoKey, groupId);
+    }
+    const takenAt = it.takenAt ? toDate(it.takenAt).toISOString() : fallbackTakenAt;
+    const takenSource = it.takenAt ? (it.takenSource || 'now') : sState.takenSource;
+    let thumb = null;
+    if (!thumbUsed.has(photoKey)) {
+      thumb = it.photoId ? (it.thumb || null) : (sState.thumb || null);
+      thumbUsed.add(photoKey);
+    }
     const rec = {
       id: `r_${now.getTime() + i}_${Math.random().toString(36).slice(2, 7)}`,
       kind: 'shelf',
@@ -1033,11 +1299,11 @@ async function saveShelfRecords() {
       totalQty: c.totalQty,
       zeroState: it.zeroState,
       staff,
-      takenAt, takenSource: sState.takenSource,
+      takenAt, takenSource,
       savedAt,
       area,
       note,
-      thumb: i === 0 ? (sState.thumb || null) : null,
+      thumb,
     };
     try {
       const res = await putRecord(rec);
@@ -1387,9 +1653,10 @@ async function onConnectClick() {
 // ============================================================
 // 이벤트 연결
 // ============================================================
-function pickFile(input, useCamera) {
+function pickFile(input, useCamera, allowMultiple = false) {
   if (useCamera) input.setAttribute('capture', 'environment');
   else input.removeAttribute('capture');
+  input.multiple = !useCamera && !!allowMultiple;
   input.value = '';
   input.click();
 }
@@ -1423,12 +1690,12 @@ function bindEvents() {
 
   // ---- 약장 재고 ----
   $('#shelfCameraBtn').addEventListener('click', () => pickFile($('#shelfInput'), true));
-  $('#shelfGalleryBtn').addEventListener('click', () => pickFile($('#shelfInput'), false));
-  $('#shelfPhotoChangeBtn').addEventListener('click', () => pickFile($('#shelfInput'), false));
+  $('#shelfGalleryBtn').addEventListener('click', () => pickFile($('#shelfInput'), false, true));
+  $('#shelfPhotoChangeBtn').addEventListener('click', () => pickFile($('#shelfInput'), false, true));
   $('#shelfPhotoRemoveBtn').addEventListener('click', clearShelfPhoto);
   $('#shelfInput').addEventListener('change', (ev) => {
-    const f = ev.target.files && ev.target.files[0];
-    if (f) handleShelfFile(f);
+    const files = ev.target.files;
+    if (files && files.length) handleShelfFiles(files);
   });
   $('#shelfAutoBtn').addEventListener('click', runShelfAutoRecognize);
   $('#shelfAreaChips').addEventListener('click', (ev) => {
@@ -1473,6 +1740,7 @@ function bindEvents() {
   });
   $('#shelfItems').addEventListener('click', onShelfItemsClick);
   $('#shelfItems').addEventListener('input', onShelfItemsInput);
+  $('#shelfItems').addEventListener('change', onShelfItemsChange);
   $('#shelfSaveBtn').addEventListener('click', saveShelfRecords);
 
   // ---- 재고장 기록 ----
@@ -1580,6 +1848,7 @@ async function init() {
     getSyncStatus,
     connectWithCode,
     runShelfAutoRecognize,
+    makeRecogDataUrl,
   };
 }
 
