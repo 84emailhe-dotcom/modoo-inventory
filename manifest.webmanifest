@@ -1,0 +1,40 @@
+{
+  "id": "/modoo-inventory/",
+  "name": "모두의 재고장",
+  "short_name": "모재",
+  "description": "사진으로 기록하는 약국 실재고 장부 — 알약 카운터 · 약장 재고",
+  "lang": "ko",
+  "dir": "ltr",
+  "start_url": "/modoo-inventory/index.html",
+  "scope": "/modoo-inventory/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#F3F6F5",
+  "theme_color": "#0F7E8C",
+  "icons": [
+    {
+      "src": "./icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

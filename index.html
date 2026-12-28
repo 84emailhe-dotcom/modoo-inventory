@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>모두의 재고장 — 사진으로 기록하는 약국 실재고 장부</title>
+  <meta name="description" content="알약 카운터 · 약장 재고를 사진과 촬영 시각으로 가볍게 기록하는 약국 실재고 장부 (프로토타입)">
+  <meta name="theme-color" content="#0F7E8C">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="모재">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icons/icon.svg" type="image/svg+xml">
+  <link rel="icon" href="./icons/favicon-32.png" sizes="32x32" type="image/png">
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="./css/styles.css">
+</head>
+<body>
+<a class="skip-link" href="#main">본문으로 건너뛰기</a>
+
+<div class="app" id="app">
+  <header class="app-header">
+    <div class="install-bar" id="installBar" hidden>
+      <span>홈 화면에 <b>앱으로 설치</b>해서 쓰세요</span>
+      <button type="button" class="install-btn" id="installBtn">앱 설치</button>
+      <button type="button" class="install-close" id="installClose" aria-label="앱 설치 안내 닫기">✕</button>
+    </div>
+
+    <div class="brand-row">
+      <span class="brand-logo" aria-hidden="true">
+        <img src="./icons/icon.svg" alt="">
+      </span>
+      <div class="brand-text">
+        <h1>모두의 재고장</h1>
+        <p>사진으로 기록하는 약국 실재고 장부</p>
+      </div>
+    </div>
+
+    <nav class="view-tabs" role="tablist" aria-label="화면 전환">
+      <button type="button" class="view-tab is-active" role="tab" aria-selected="true" data-tab="counter" id="tabBtnCounter">알약 카운터</button>
+      <button type="button" class="view-tab" role="tab" aria-selected="false" data-tab="shelf" id="tabBtnShelf">약장 재고</button>
+      <button type="button" class="view-tab" role="tab" aria-selected="false" data-tab="records" id="tabBtnRecords">재고장 기록 <span class="count-badge" id="recordCountBadge">0</span></button>
+    </nav>
+  </header>
+
+  <main id="main" tabindex="-1">
+
+    <!-- ===================== 탭 1 · 알약 카운터 ===================== -->
+    <section class="tab-panel is-active" id="tab-counter" role="tabpanel" aria-label="알약 카운터">
+      <div class="intro-card">
+        <p>알약을 <b>트레이에 한 층으로 펼쳐</b> 사진을 찍으면 자동으로 세어 드려요.</p>
+        <p class="intro-sub">초록 점을 누르면 빼고, 빈 곳을 누르면 더할 수 있어요.</p>
+      </div>
+
+      <div class="card">
+        <div class="photo-actions" id="pillPhotoActions">
+          <button type="button" class="btn btn-primary btn-big" id="pillCameraBtn">사진 찍기</button>
+          <button type="button" class="btn btn-outline btn-big" id="pillGalleryBtn">앨범에서 고르기</button>
+        </div>
+
+        <div class="stage-wrap" id="pillStageWrap" hidden>
+          <div class="stage-badge" aria-live="polite"><span>총</span> <b id="pillTotalChip">0</b><span>정</span></div>
+          <div class="stage-busy" id="pillBusy" hidden>
+            <span class="spinner" aria-hidden="true"></span>세는 중…
+          </div>
+          <canvas id="pillCanvas" class="pill-canvas" aria-label="알약 사진과 감지된 초록 점. 빈 곳을 누르면 알약을 더하고, 초록 점을 누르면 뺍니다."></canvas>
+          <div class="stage-foot">
+            <span class="stage-caption" id="pillPhotoCaption"></span>
+            <button type="button" class="link-btn" id="pillChangeBtn">다른 사진</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card count-card" id="pillCountCard" hidden>
+        <div class="count-head">
+          <div class="count-big"><span id="pillTotal">0</span><small>정</small></div>
+          <div class="count-side">
+            <div>자동 감지 <b id="pillDetected">0</b>정</div>
+            <div>손보정 <b id="pillAdjust">0</b></div>
+            <div class="count-tip">사진의 초록 점을 눌러 맞춰 보세요</div>
+          </div>
+        </div>
+        <div class="count-actions">
+          <button type="button" class="btn btn-outline btn-mid" id="pillUndoBtn" disabled>되돌리기</button>
+          <button type="button" class="btn btn-outline btn-mid" id="pillResetBtn" disabled>초기화</button>
+        </div>
+      </div>
+
+      <div class="card save-card" id="pillSaveCard" hidden>
+        <h2 class="card-title">어떤 약인가요?</h2>
+        <div class="search-wrap">
+          <input type="search" id="pillDrugSearch" class="input input-big" placeholder="약품명 검색 (예: 가스터디정)" autocomplete="off" enterkeyhint="search">
+          <ul class="suggest-list" id="pillDrugList" role="listbox" aria-label="약품 검색 결과" hidden></ul>
+        </div>
+        <div class="drug-chip" id="pillDrugChip" hidden>
+          <div class="drug-chip-text">
+            <div class="drug-chip-name" id="pillDrugChipName"></div>
+            <div class="drug-chip-sub" id="pillDrugChipSub"></div>
+          </div>
+          <button type="button" class="chip-clear" id="pillDrugClear" aria-label="선택한 약품 지우기">✕</button>
+        </div>
+
+        <div class="field-row">
+          <span class="field-label">상태</span>
+          <div class="seg" role="group" aria-label="개봉 여부">
+            <button type="button" class="seg-btn is-on" id="pillOpenedBtn" aria-pressed="true">개봉 · 낱알</button>
+            <button type="button" class="seg-btn" id="pillSealedBtn" aria-pressed="false">미개봉 · 통째</button>
+          </div>
+        </div>
+
+        <div class="save-foot">
+          <span class="staff-line" id="pillStaffLine"></span>
+          <button type="button" class="btn btn-primary btn-big btn-save" id="pillSaveBtn">재고장에 저장</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================== 탭 2 · 약장 재고 ===================== -->
+    <section class="tab-panel" id="tab-shelf" role="tabpanel" aria-label="약장 재고" hidden>
+      <div class="intro-card">
+        <p>약장 한 칸을 찍고 <b>가로 × 세로 × 높이</b>만 눌러 주세요. 완통 수는 자동으로 계산돼요.</p>
+        <p class="intro-sub">조제 중 리필한 카세트는 <b>영점 보류</b>로 따로 모아 둘 수 있어요.</p>
+      </div>
+
+      <div class="card">
+        <h2 class="card-title"><span class="step-num">1</span>약장 사진</h2>
+        <div class="photo-actions" id="shelfPhotoActions">
+          <button type="button" class="btn btn-primary btn-big" id="shelfCameraBtn">약장 사진 찍기</button>
+          <button type="button" class="btn btn-outline btn-big" id="shelfGalleryBtn">앨범에서 고르기</button>
+        </div>
+        <div class="shelf-photo" id="shelfPhotoBox" hidden>
+          <img id="shelfPhotoImg" alt="약장 사진 미리보기">
+          <div class="shelf-photo-meta">
+            <span class="photo-time" id="shelfPhotoTime"></span>
+            <span class="photo-links">
+              <button type="button" class="link-btn" id="shelfPhotoChangeBtn">다른 사진</button>
+              <button type="button" class="link-btn danger" id="shelfPhotoRemoveBtn">사진 빼기</button>
+            </span>
+          </div>
+        </div>
+        <div class="field-block">
+          <label class="field-label" for="shelfArea">구역 · 칸</label>
+          <input type="text" id="shelfArea" class="input input-big" placeholder="예: 소화기 2번 칸" autocomplete="off">
+          <div class="area-chips" id="shelfAreaChips"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 class="card-title"><span class="step-num">2</span>품목 추가</h2>
+        <div class="search-wrap">
+          <input type="search" id="shelfDrugSearch" class="input input-big" placeholder="약품명 검색 (예: 가스터디정)" autocomplete="off" enterkeyhint="search">
+          <ul class="suggest-list" id="shelfDrugList" role="listbox" aria-label="약품 검색 결과" hidden></ul>
+        </div>
+        <div class="shelf-items" id="shelfItems"></div>
+        <p class="empty-hint" id="shelfItemsEmpty">아직 추가한 품목이 없어요. 위에서 약품명을 검색해 추가해 주세요.</p>
+      </div>
+
+      <div class="card save-card">
+        <div class="save-foot">
+          <span class="staff-line" id="shelfStaffLine"></span>
+          <button type="button" class="btn btn-primary btn-big btn-save" id="shelfSaveBtn" disabled>약장 재고장에 저장</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================== 탭 3 · 재고장 기록 ===================== -->
+    <section class="tab-panel" id="tab-records" role="tabpanel" aria-label="재고장 기록" hidden>
+      <div class="card">
+        <h2 class="card-title">담당자</h2>
+        <div class="staff-row">
+          <input type="text" id="staffInput" class="input input-big" placeholder="이름을 넣어 주세요 (예: 담당 약사)" autocomplete="name" enterkeyhint="done">
+          <span class="staff-saved" id="staffSavedHint" hidden>저장됨</span>
+        </div>
+        <p class="hint">한 번 넣으면 이 기기에 저장되어 모든 기록에 자동으로 들어가요.</p>
+      </div>
+
+      <div class="card">
+        <div class="export-row">
+          <button type="button" class="btn btn-outline btn-mid" id="exportCsvBtn">CSV 다운로드</button>
+          <button type="button" class="btn btn-outline btn-mid" id="exportJsonBtn">JSON 내보내기</button>
+        </div>
+        <p class="hint">추후 Pmplus20 대조와 재고 장부(inventory_core)에 그대로 넣을 수 있는 형식이에요.</p>
+      </div>
+
+      <div class="filter-row" id="recordFilters" role="tablist" aria-label="기록 거르기">
+        <button type="button" class="filter-chip is-active" data-filter="all" role="tab" aria-selected="true">전체 <b id="filterCountAll">0</b></button>
+        <button type="button" class="filter-chip" data-filter="pill" role="tab" aria-selected="false">알약 카운터 <b id="filterCountPill">0</b></button>
+        <button type="button" class="filter-chip" data-filter="shelf" role="tab" aria-selected="false">약장 재고 <b id="filterCountShelf">0</b></button>
+        <button type="button" class="filter-chip hold" data-filter="hold" role="tab" aria-selected="false">영점 보류 <b id="filterCountHold">0</b></button>
+      </div>
+
+      <div class="record-list" id="recordList"></div>
+      <div class="empty-state" id="recordEmpty" hidden>
+        <div class="empty-icon" aria-hidden="true">📦</div>
+        <p>아직 저장된 기록이 없어요.</p>
+        <p class="hint">알약 카운터나 약장 재고에서 저장하면 여기에 모여요.</p>
+      </div>
+      <p class="footnote">프로토타입 · 기록은 이 기기에만 저장해요(외부 서버로 보내지 않아요). 원본 사진은 저장하지 않고, 약장 사진은 작은 미리보기만 남겨요.</p>
+    </section>
+  </main>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<input type="file" id="pillInput" accept="image/*" hidden>
+<input type="file" id="shelfInput" accept="image/*" hidden>
+
+<script type="module" src="./js/app.js"></script>
+</body>
+</html>
