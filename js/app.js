@@ -5,7 +5,7 @@
 // ============================================================
 import { analyzePills } from './counter.js';
 import { getPhotoTime } from './exif.js';
-import { loadDrugs, searchDrugs, matchDrugFromAI, drugCount } from './drugs.js';
+import { loadDrugs, searchDrugs, matchDrugFromAI, drugCount, stockedCount, normName as normDrugName } from './drugs.js';
 import { analyzeShelfPhoto, isAnalyzeReady } from './analyze.js';
 import {
   putRecord, getAllRecords, deleteRecord,
@@ -167,7 +167,7 @@ function attachAutocomplete({ input, list, onSelect }) {
       btn.type = 'button';
       btn.dataset.idx = String(i);
       btn.append(el('div', 'suggest-name', d.name));
-      btn.append(el('div', 'suggest-sub', `보험코드 ${d.code} · 규격 ${d.specText || '—'}`));
+      btn.append(el('div', 'suggest-sub', `${drugCodeText(d.code)} · 규격 ${d.specText || '—'}`));
       li.append(btn);
       list.append(li);
     });
@@ -406,7 +406,7 @@ function setPillDrug(drug) {
     return;
   }
   $('#pillDrugChipName').textContent = drug.name;
-  $('#pillDrugChipSub').textContent = `보험코드 ${drug.code} · 규격 ${drug.specText || '—'}`;
+  $('#pillDrugChipSub').textContent = `${drugCodeText(drug.code)} · 규격 ${drug.specText || '—'}`;
   $('#pillDrugChip').hidden = false;
   $('.search-wrap', $('#pillSaveCard')).hidden = true;
   $('#pillDrugList').hidden = true;
@@ -470,26 +470,60 @@ function guessUnit(specText) {
   return '정';
 }
 
-// 겹침 의심 판정 키: 보험코드 + 규격 (보험코드가 없으면 정규화한 약품명 + 규격)
+// 보험코드 표시: 비급여(gtin:) 는 표준코드로 보여 줍니다
+function drugCodeText(code) {
+  const c = String(code || '').trim();
+  if (!c) return '보험코드 미연결';
+  if (c.startsWith('gtin:')) return `표준코드 ${c.slice(5)}`;
+  return `보험코드 ${c}`;
+}
+
+// 약품명에서 괄호(성분명) 앞 제품명만 정규화
+function normDrugHead(name) {
+  const s = String(name || '');
+  const i = s.indexOf('(');
+  return normDrugName(i > 0 ? s.slice(0, i) : s);
+}
+function strengthTokenOf(s) {
+  const m = normDrugName(s).match(/(\d+(?:\.\d+)?)(mg|mcg|ml|g|%)/);
+  return m ? `${parseFloat(m[1])}${m[2]}` : '';
+}
+
+// 겹침 판정 키: 보험코드 + 규격 (보험코드가 없으면 정규화한 약품명+함량 + 규격)
+//  · 30C ↔ 30캡슐, 100T ↔ 100정 을 같은 규격으로 봅니다
 function normSpecKey(spec) {
   let t = String(spec || '').toLowerCase().replace(/\s+/g, '');
-  t = t.replace(/(\d+)(캡슐|캡|c)(?=$|[\/·(])/g, '$1c');
-  t = t.replace(/(\d+)(정|t)(?=$|[\/·(])/g, '$1t');
+  t = t.replace(/(\d+)(캡슐|캡|c)(?=$|[\/·(]|병|ptp)/g, '$1c');
+  t = t.replace(/(\d+)(정|t)(?=$|[\/·(]|병|ptp)/g, '$1t');
   return t;
 }
 function overlapKeyOf(it) {
   const code = String((it.drug && it.drug.code) || '').trim();
   const spec = normSpecKey(it.specText);
   if (code) return `code:${code}|${spec}`;
-  const name = String((it.drug && it.drug.name) || '').toLowerCase().replace(/\s+/g, '');
-  return `name:${name}|${spec}`;
+  const rawName = String((it.drug && it.drug.name) || '');
+  const head = normDrugHead(rawName);
+  const base = head.replace(/(\d+(?:\.\d+)?)(mg|mcg|ml|g|%)/g, '');
+  const inName = strengthTokenOf(rawName.replace(/^.*?\(/, ''));
+  const strength = strengthTokenOf(it.strength || '') || inName;
+  return `name:${base}|${strength}|${spec}`;
 }
-// 다른 사진에서 같은 약(보험코드+규격 / 약품명+규격)이 또 나왔는지 다시 계산
+// 겹침 자동 통합 문구: "사진 1·2 겹침 통합 (최대 2통)" / 합산 모드 "사진 1·2 따로 합산 (3통)"
+function mergedNoteText(m) {
+  if (!m || !m.photos || !m.photos.length) return '';
+  const photos = m.photos.join('·');
+  const sumN = Math.min(20, m.counts.reduce((a, b) => a + b, 0));
+  const maxN = Math.min(20, Math.max(...m.counts));
+  if (m.mode === 'sum') return `사진 ${photos} 따로 합산 (${sumN}통)`;
+  return `사진 ${photos} 겹침 통합 (최대 ${maxN}통)`;
+}
+// 다른 사진에서 같은 약(보험코드+규격 / 약품명+함량+규격)이 또 나왔는지 다시 계산
+//  · 자동 통합된 카드(overlapMerged)는 통합 전에 이미 한 카드라 다시 겹침을 따지지 않습니다
 function refreshAllOverlaps() {
   for (const it of sState.items) {
-    if (!it.photoId || it.overlapKept) continue;
+    if (!it.photoId || it.overlapKept || it.overlapMerged) continue;
     const key = overlapKeyOf(it);
-    const other = sState.items.find((x) => x.id !== it.id && x.photoId && x.photoId !== it.photoId && !x.overlapKept && overlapKeyOf(x) === key);
+    const other = sState.items.find((x) => x.id !== it.id && x.photoId && x.photoId !== it.photoId && !x.overlapKept && !x.overlapMerged && overlapKeyOf(x) === key);
     it.overlapWith = other ? other.id : null;
   }
 }
@@ -505,9 +539,10 @@ function addShelfItem(drug) {
     openQty: 0,
     zeroState: null,
     auto: false, confidence: null, openBox: false, unmatched: false, visibleCount: null,
+    strength: '',
     note: '',
     photoId: null, photoNo: null, takenAt: null, takenSource: null, thumb: null,
-    overlapWith: null, overlapKept: false,
+    overlapWith: null, overlapKept: false, overlapMerged: null,
   });
   renderShelfItems();
 }
@@ -570,21 +605,24 @@ function buildShelfItemCard(it) {
   const c = itemComputed(it);
   const overlapTarget = it.overlapWith != null ? sState.items.find((x) => x.id === it.overlapWith) : null;
   if (overlapTarget) card.classList.add('has-overlap');
+  if (it.overlapMerged) card.classList.add('has-merged');
 
   // 머리글
   const head = el('div', 'item-head');
   const title = el('div', 'item-title');
   title.append(el('div', 'item-name', it.drug.name));
-  const subParts = [it.drug.code ? `보험코드 ${it.drug.code}` : '보험코드 미연결'];
+  const subParts = [drugCodeText(it.drug.code)];
   if (it.auto && it.visibleCount) subParts.push(`앞줄 보이는 개수 ${it.visibleCount}개`);
   title.append(el('div', 'item-sub', subParts.join(' · ')));
 
-  if (it.auto || it.unmatched || it.openBox || overlapTarget) {
+  if (it.auto || it.unmatched || it.openBox || overlapTarget || it.overlapMerged || (it.drug && it.drug.stocked)) {
     const badges = el('div', 'item-badges');
     if (it.auto) badges.append(el('span', 'item-badge auto', `자동 인식 ${Math.round((it.confidence ?? 0.5) * 100)}%`));
+    if (it.drug && it.drug.stocked) badges.append(el('span', 'item-badge stocked', '우리 사입'));
     if (it.auto && (it.confidence ?? 1) < 0.6) badges.append(el('span', 'item-badge warn', '확인 필요'));
     if (it.openBox) badges.append(el('span', 'item-badge openbox', '열린 박스'));
     if (overlapTarget) badges.append(el('span', 'item-badge overlap', '겹침 의심'));
+    if (it.overlapMerged) badges.append(el('span', 'item-badge merged', '겹침 통합'));
     if (it.unmatched) {
       badges.append(el('span', 'item-badge danger', '약품 확인 필요'));
       const rep = el('button', 'link-btn item-replace-btn', '약품 바꾸기');
@@ -620,7 +658,22 @@ function buildShelfItemCard(it) {
   specRow.append(specLabel, specInput);
   card.append(specRow);
 
-  // 겹침 의심 — 다른 사진에 같은 약(보험코드+규격)이 또 나온 경우: 조용히 합치지 않고 선택하게 함
+  // 겹침 자동 통합 — 다른 사진에 같은 약이 또 나오면 1장 카드로 합치고 가장 큰 앞줄 개수를 가로에 넣음
+  //  · 통짜로 찍은 두 더미라면 1탭 '따로 세기 (+합산)' 로 합산
+  if (it.overlapMerged) {
+    const mb = el('div', 'merged-box');
+    mb.append(el('div', 'merged-text', mergedNoteText(it.overlapMerged)));
+    const isSum = it.overlapMerged.mode === 'sum';
+    const toggle = el('button', 'merged-btn', isSum ? '겹침으로 되돌리기' : '따로 세기 (+합산)');
+    toggle.type = 'button';
+    toggle.dataset.action = 'merged-toggle';
+    toggle.dataset.id = String(it.id);
+    toggle.setAttribute('aria-label', isSum ? '겹침 통합으로 되돌리기' : '따로 세어 합산하기');
+    mb.append(toggle);
+    card.append(mb);
+  }
+
+  // 겹침 의심 — 규격을 고친 뒤처럼 통합할 수 없는 경우에만 선택지로 남김
   if (overlapTarget) {
     const ob = el('div', 'overlap-box');
     const tname = `${overlapTarget.drug.name}${overlapTarget.specText ? ' · ' + overlapTarget.specText : ''}`;
@@ -778,6 +831,17 @@ function onShelfItemsClick(ev) {
     sState.items = sState.items.filter((x) => x.id !== id);
     if (sState.replaceId === id) sState.replaceId = null;
     sState.items.forEach((x) => { if (x.overlapWith === id) x.overlapWith = null; });
+    renderShelfItems();
+    return;
+  }
+  if (action === 'merged-toggle') {
+    // 겹침 자동 통합 카드: 기본은 가장 큰 앞줄 개수(최대) → 1탭으로 진짜 두 더미일 때만 합산
+    const m = it.overlapMerged;
+    if (!m) return;
+    const maxN = Math.min(20, Math.max(1, Math.max(...m.counts)));
+    const sumN = Math.min(20, Math.max(1, m.counts.reduce((a, b) => a + b, 0)));
+    m.mode = m.mode === 'sum' ? 'max' : 'sum';
+    it.w = m.mode === 'sum' ? sumN : maxN;
     renderShelfItems();
     return;
   }
@@ -956,7 +1020,7 @@ function applyRecognizedItems(items, opts = {}) {
   let matchedCount = 0;
   let unmatchedCount = 0;
   let added = 0;
-  let overlapCount = 0;
+  let mergedCount = 0;
   for (const it of items) {
     const name = String((it && it.drug_name) || '').trim();
     if (name.length < 2) continue;
@@ -965,17 +1029,17 @@ function applyRecognizedItems(items, opts = {}) {
     let unmatched = false;
     if (match) {
       drug = match;
-      matchedCount++;
     } else {
       unmatched = true;
-      unmatchedCount++;
       const spec = String(it.pack_size || '').trim();
       drug = { code: '', name: name.slice(0, 120), spec: spec || '1', unit: guessUnit(spec), specText: spec || '' };
     }
     const visible = Math.min(20, Math.max(1, parseInt(it.visible_count, 10) || 1));
     const packSize = String(it.pack_size || '').trim();
+    // 사진에 규격이 안 보였으면 약품 목록의 규격(우리 사입 품목은 가장 많이 사입한 포장)으로 채웁니다
     const specText = packSize || drug.specText || '';
     const conf = (typeof it.confidence === 'number' && Number.isFinite(it.confidence)) ? it.confidence : 0.5;
+    const strength = String(it.strength || '').trim().slice(0, 40);
     const noteBits = [`자동 인식 ${Math.round(conf * 100)}%`];
     if (it.has_open_box) noteBits.push('열린 박스');
     if (it.note) noteBits.push(String(it.note).slice(0, 60));
@@ -995,6 +1059,7 @@ function applyRecognizedItems(items, opts = {}) {
       openBox: !!it.has_open_box,
       unmatched,
       visibleCount: visible,
+      strength,
       note: noteBits.join(' · '),
       photoId: photo ? photo.id : null,
       photoNo: photo ? (opts.photoNo || photo.idx + 1) : null,
@@ -1003,22 +1068,46 @@ function applyRecognizedItems(items, opts = {}) {
       thumb: photo ? photo.thumb : null,
       overlapWith: null,
       overlapKept: false,
+      overlapMerged: null,
     };
-    sState.items.push(newItem);
-    added++;
 
-    // 겹침 의심: 같은 배치(저장 전 품목)의 “다른 사진”에서 같은 보험코드+규격(없으면 이름+규격)이 또 나온 경우
+    // v2.4 겹침 자동 통합: 같은 배치의 “다른 사진”에 같은 약(보험코드+규격 / 이름+함량+규격)이
+    //  또 나오면 별도 카드를 만들지 않고 이미 있는 1장 카드로 합칩니다.
+    //  · 가로 값은 합산이 아니라 가장 크게 보인 앞줄 개수(최대). 두 더미라면 카드의 '따로 세기 (+합산)' 1탭.
     if (photo) {
+      const pno = opts.photoNo || photo.idx + 1;
       const key = overlapKeyOf(newItem);
-      const other = sState.items.find((x) => x.id !== newItem.id && x.photoId && x.photoId !== photo.id && !x.overlapKept && overlapKeyOf(x) === key);
-      if (other) {
-        newItem.overlapWith = other.id;
-        overlapCount++;
+      const existing = sState.items.find((x) => x.photoId && x.photoId !== photo.id && !x.overlapKept
+        && !x.manualSplit && overlapKeyOf(x) === key);
+      if (existing) {
+        const prev = existing.overlapMerged;
+        const photos = prev ? prev.photos.slice() : [existing.photoNo];
+        const counts = prev ? prev.counts.slice() : [existing.visibleCount ?? existing.w];
+        if (photos[photos.length - 1] === pno) {
+          // 같은 사진의 같은 약을 또 읽은 경우 → 그 사진의 개수는 큰 쪽
+          counts[counts.length - 1] = Math.max(counts[counts.length - 1], visible);
+        } else {
+          photos.push(pno);
+          counts.push(visible);
+        }
+        const mode = prev ? prev.mode : 'max';
+        existing.overlapMerged = { photos, counts, mode };
+        existing.openBox = existing.openBox || newItem.openBox;
+        existing.visibleCount = Math.max(existing.visibleCount ?? 1, visible);
+        const maxN = Math.min(20, Math.max(1, Math.max(...counts)));
+        const sumN = Math.min(20, Math.max(1, counts.reduce((a, b) => a + b, 0)));
+        existing.w = mode === 'sum' ? sumN : maxN;
+        mergedCount++;
+        continue;
       }
     }
+    sState.items.push(newItem);
+    added++;
+    // 겹침으로 합쳐진 항목은 이미 있는 카드의 상태를 그대로 쓰므로 여기서만 셉니다
+    if (match) matchedCount++; else unmatchedCount++;
   }
   renderShelfItems();
-  return { added, matchedCount, unmatchedCount, overlapCount };
+  return { added, matchedCount, unmatchedCount, mergedCount };
 }
 
 async function runShelfAutoRecognize() {
@@ -1045,7 +1134,7 @@ async function runShelfAutoRecognize() {
   sState.autoIndex = 1;
   setAutoStatus(multi ? `사진 1/${total} 인식 중… (보통 5~15초)` : '사진에서 약품을 찾는 중… (보통 5~15초)', 'busy');
   updateAutoButton();
-  const sum = { added: 0, matched: 0, unmatched: 0, overlaps: 0, okPhotos: 0, failedPhotos: 0, errors: [] };
+  const sum = { added: 0, merged: 0, matched: 0, unmatched: 0, okPhotos: 0, failedPhotos: 0, errors: [] };
   try {
     await ensureDrugsLoaded();
     const area = ($('#shelfArea').value || '').trim();
@@ -1060,11 +1149,11 @@ async function runShelfAutoRecognize() {
         const res = await analyzeShelfPhoto({ image: ph.photoData, area });
         const items = (res && Array.isArray(res.items)) ? res.items : [];
         const r = applyRecognizedItems(items, { photo: ph, photoNo: i + 1, multi });
-        if (r.added > 0) {
+        if (r.added > 0 || r.mergedCount > 0) {
           sum.added += r.added;
           sum.matched += r.matchedCount;
           sum.unmatched += r.unmatchedCount;
-          sum.overlaps += r.overlapCount;
+          sum.merged += r.mergedCount;
           sum.okPhotos++;
           ph.done = true;
           ph.photoData = null; // 인식이 끝난 사진의 전송본은 메모리에서 비움 (썸네일·EXIF 시각은 유지)
@@ -1077,7 +1166,7 @@ async function runShelfAutoRecognize() {
     }
 
     const unmatched = sum.unmatched;
-    const overlaps = sum.overlaps;
+    const merged = sum.merged;
     const failed = sum.failedPhotos;
     if (!multi) {
       // 단일 사진: 기존 안내 문구 유지
@@ -1093,20 +1182,20 @@ async function runShelfAutoRecognize() {
       showToast(`사진에서 ${sum.added}품목을 한 번에 찾았어요`, 3000);
       return;
     }
-    if (sum.added === 0 && failed > 0) {
+    if (sum.added === 0 && merged === 0 && failed > 0) {
       setAutoStatus(sum.errors[0] || '자동 인식에 실패했어요. 잠시 후 다시 시도해 주세요.', 'error');
       return;
     }
-    if (sum.added === 0) {
+    if (sum.added === 0 && merged === 0) {
       setAutoStatus('사진에서 약을 찾지 못했어요. 약이 잘 보이게 다시 찍어 보세요.', 'warn');
       return;
     }
     const bits = [`${sum.okPhotos}/${total}장에서 ${sum.added}품목을 찾았어요`];
+    if (merged) bits.push(`겹침 통합 ${merged}건`);
     if (unmatched) bits.push(`${unmatched}품목은 약품 확인 필요`);
-    if (overlaps) bits.push(`겹침 의심 ${overlaps}건`);
     if (failed) bits.push(`사진 ${failed}장 실패`);
-    setAutoStatus(`${bits.join(' · ')}. 가려진 곳만 고쳐 주세요.`, (unmatched || overlaps || failed) ? 'warn' : 'ok');
-    showToast(`사진 ${sum.okPhotos}장에서 ${sum.added}품목을 찾았어요`, 3000);
+    setAutoStatus(`${bits.join(' · ')}. 가려진 곳만 고쳐 주세요.`, (unmatched || failed) ? 'warn' : 'ok');
+    showToast(`사진 ${sum.okPhotos}장에서 ${sum.added}품목을 찾았어요${merged ? ` (겹침 통합 ${merged}건)` : ''}`, 3000);
   } catch (err) {
     setAutoStatus((err && err.message) ? err.message : '자동 인식에 실패했어요. 잠시 후 다시 시도해 주세요.', 'error');
   } finally {
@@ -1269,7 +1358,8 @@ async function saveShelfRecords() {
   for (let i = 0; i < sState.items.length; i++) {
     const it = sState.items[i];
     const c = itemComputed(it);
-    const note = [it.note, userMemo].filter(Boolean).join(' · ').slice(0, 300);
+    const mergedNote = it.overlapMerged ? mergedNoteText(it.overlapMerged) : '';
+    const note = [it.note, mergedNote, userMemo].filter(Boolean).join(' · ').slice(0, 300);
     const photoKey = it.photoId || 'manual';
     let groupId = groupIdByPhoto.get(photoKey);
     if (!groupId) {
@@ -1724,6 +1814,9 @@ function bindEvents() {
           it.drug = d;
           if (!it.specText || it.unmatched) it.specText = d.specText || it.specText;
           it.unmatched = false;
+          it.overlapMerged = null;
+          it.overlapWith = null;
+          refreshAllOverlaps();
           if (it.note) {
             it.note = it.note
               .replace(/ · 약품 수동 확인 필요/g, '')
@@ -1843,6 +1936,11 @@ async function init() {
     analyzePills,
     matchDrugFromAI,
     drugCount,
+    stockedCount,
+    normSpecKey,
+    overlapKeyOf,
+    mergedNoteText,
+    applyRecognizedItems,
     isConfigured,
     refreshNow,
     getSyncStatus,

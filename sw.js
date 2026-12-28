@@ -1,6 +1,7 @@
 // 모두의 재고장 — 서비스 워커 (앱 껍데기 오프라인 캐시)
-// 약품 목록(data/drug_master_light.json)과 설정(js/config.js)은 네트워크 우선으로 새로 받고, 실패하면 캐시 사용.
-const CACHE = 'modoo-inventory-v6';
+// 약품 목록(data/drug_master_light.json · data/pharmacy_drugs.json)과 설정(js/config.js)은
+// 네트워크 우선으로 새로 받고, 실패하면 캐시 사용.
+const CACHE = 'modoo-inventory-v7';
 
 const PRECACHE = [
   './',
@@ -14,6 +15,7 @@ const PRECACHE = [
   './js/drugs.js',
   './js/store.js',
   './manifest.webmanifest',
+  './data/pharmacy_drugs.json',
   './icons/icon.svg',
   './icons/icon-192.png',
   './icons/icon-512.png',
@@ -23,6 +25,7 @@ const PRECACHE = [
 ];
 
 const DRUG_DATA = 'data/drug_master_light.json';
+const PHARMACY_DATA = 'data/pharmacy_drugs.json';
 const CONFIG_JS = 'js/config.js';
 
 self.addEventListener('install', (ev) => {
@@ -64,7 +67,7 @@ self.addEventListener('fetch', (ev) => {
   if (url.origin !== self.location.origin) return;
 
   // 약품 목록 · 설정 파일: 네트워크 먼저, 실패하면 캐시
-  if (url.pathname.endsWith(DRUG_DATA) || url.pathname.endsWith(CONFIG_JS)) {
+  if (url.pathname.endsWith(DRUG_DATA) || url.pathname.endsWith(PHARMACY_DATA) || url.pathname.endsWith(CONFIG_JS)) {
     ev.respondWith(networkFirst(req));
     return;
   }
