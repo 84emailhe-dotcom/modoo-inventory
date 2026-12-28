@@ -796,6 +796,15 @@ function setAutoStatus(text, kind) {
   box.hidden = false;
 }
 
+// 자동 인식이 아직 꺼져 있을 때의 안내 문구
+//  · 서버 설정(공용 설정)은 됐고 약국 코드만 없으면 → 코드를 넣으면 켜진다고 안내
+//  · 서버 설정 자체가 비어 있으면 → 기존 문구 유지
+function autoNotReadyMessage() {
+  return isConfigured()
+    ? '재고장 기록 탭에서 약국 코드를 넣으면 켜져요'
+    : '설정 후 자동 인식 가능 (지금은 직접 검색 추가)';
+}
+
 function updateAutoButton() {
   const btn = $('#shelfAutoBtn');
   const hint = $('#shelfAutoHint');
@@ -819,7 +828,7 @@ function updateAutoButton() {
 
   if (!ready) {
     btn.disabled = true;
-    hint.textContent = '설정 후 자동 인식 가능 (지금은 직접 검색 추가)';
+    hint.textContent = autoNotReadyMessage();
     hint.hidden = false;
   } else if (!hasPhoto) {
     btn.disabled = true;
@@ -883,7 +892,7 @@ function applyRecognizedItems(items) {
 async function runShelfAutoRecognize() {
   if (sState.autoBusy) return;
   if (!isAnalyzeReady()) {
-    showToast('설정 후 자동 인식 가능 (지금은 직접 검색 추가)');
+    showToast(autoNotReadyMessage());
     return;
   }
   if (!sState.photoData) {

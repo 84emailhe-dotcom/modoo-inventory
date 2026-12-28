@@ -1,7 +1,7 @@
 {
   "id": "/modoo-inventory/",
   "name": "모두의 재고장",
-  "short_name": "모재",
+  "short_name": "모두의재고장",
   "description": "사진으로 기록하는 약국 실재고 장부 — 알약 카운터 · 약장 재고",
   "lang": "ko",
   "dir": "ltr",
