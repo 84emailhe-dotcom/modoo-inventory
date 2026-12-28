@@ -1,11 +1,45 @@
 // 심평원 공개 약품 마스터 경량 사본(data/drug_master_light.json)을 불러와
-// 약품명/보험코드 자동완성을 제공합니다.
+// 약품명/보험코드 자동완성과 "사진 자동 인식 결과 → 보험코드 연결"을 제공합니다.
 
 let drugs = null;
 let loadingPromise = null;
 
 function normalize(s) {
   return String(s || '').toLowerCase().replace(/\s+/g, '');
+}
+
+// 함량 표기 통일: ㎎/밀리그램→mg, ㎍→mcg, ㎖/밀리리터→ml, 그램→g, 공백·괄호·기호 제거
+function normName(s) {
+  return String(s || '').toLowerCase()
+    .replace(/밀리그램|밀리그람/g, 'mg')
+    .replace(/마이크로그램|마이크로그람/g, 'mcg')
+    .replace(/밀리리터|밀리리트/g, 'ml')
+    .replace(/그램|그람/g, 'g')
+    .replace(/㎎/g, 'mg')
+    .replace(/㎍|µg|μg/gi, 'mcg')
+    .replace(/㎖/g, 'ml')
+    .replace(/[\s\u00a0]+/g, '')
+    .replace(/[()[\]{}_·・+,:'"~]/g, '')
+    .replace(/-+/g, '');
+}
+
+function extractStrengths(s) {
+  const out = [];
+  const re = /(\d+(?:\.\d+)?)(mg|mcg|ml|g|%)/g;
+  const text = String(s || '');
+  let m;
+  while ((m = re.exec(text)) !== null) out.push(`${parseFloat(m[1])}${m[2]}`);
+  return out;
+}
+
+function prepDrug(d) {
+  const name = String(d.name || '');
+  const paren = name.indexOf('(');
+  // 제품명 부분(괄호 앞)과 전체 이름을 각각 정규화
+  d.headNorm = normName(paren > 0 ? name.slice(0, paren) : name);
+  d.fullNorm = normName(name);
+  d.strengthTokens = extractStrengths(d.headNorm);
+  return d;
 }
 
 export function loadDrugs() {
@@ -17,15 +51,14 @@ export function loadDrugs() {
       return r.json();
     })
     .then((j) => {
-      drugs = (j.d || []).map((row) => {
-        const d = {
-          code: row[0], name: row[1], spec: row[2], unit: row[3],
-        };
+      drugs = (j.d || []).map((row) => prepDrug({
+        code: row[0], name: row[1], spec: row[2], unit: row[3],
+      }));
+      for (const d of drugs) {
         d.nameNorm = normalize(d.name);
         d.searchText = d.nameNorm + ' ' + d.code;
         d.specText = (d.spec || '') + (d.unit || '');
-        return d;
-      });
+      }
       return drugs;
     })
     .catch((e) => { loadingPromise = null; throw e; });
@@ -33,6 +66,7 @@ export function loadDrugs() {
 }
 
 export function isLoaded() { return !!drugs; }
+export function drugCount() { return drugs ? drugs.length : 0; }
 
 /**
  * @param {string} query
@@ -65,4 +99,48 @@ export function searchDrugs(query, limit = 12) {
   }
   scored.sort((a, b) => b.score - a.score || a.d.name.length - b.d.name.length || a.d.name.localeCompare(b.d.name));
   return scored.slice(0, limit).map((x) => x.d);
+}
+
+/**
+ * 사진 자동 인식 결과 1건을 약품 마스터에 맞춰 보험코드가 있는 약품을 찾습니다.
+ * @param {{drug_name?:string, strength?:string, pack_size?:string}} item
+ * @returns {{code:string,name:string,spec:string,unit:string,specText:string}|null}
+ */
+export function matchDrugFromAI(item) {
+  if (!drugs || !item) return null;
+  const rawName = String(item.drug_name || '');
+  const qFull = normName(rawName);
+  if (qFull.length < 2) return null;
+
+  const fromField = extractStrengths(normName(item.strength || ''));
+  const fromName = extractStrengths(qFull);
+  const wantStrength = fromField[0] || fromName[0] || '';
+  const qBase = qFull.replace(/(\d+(?:\.\d+)?)(mg|mcg|ml|g|%)/g, '');
+  if (qBase.length < 2) return null;
+
+  let best = null;
+  let bestScore = 0;
+  for (let i = 0; i < drugs.length; i++) {
+    const d = drugs[i];
+    const head = d.headNorm;
+    const full = d.fullNorm;
+    const hasStrength = d.strengthTokens.length > 0;
+    const sameStrength = wantStrength && d.strengthTokens.indexOf(wantStrength) !== -1;
+    const otherStrength = wantStrength && hasStrength && !sameStrength;
+    let s = 0;
+
+    if (head === qFull || full === qFull) s = 100;
+    else if (wantStrength && head === qBase + wantStrength) s = 100;
+    else if (head.startsWith(qBase) && otherStrength) s = 12; // 같은 이름인데 함량이 다름
+    else if (head.startsWith(qFull)) s = 84 - Math.min(14, head.length - qFull.length);
+    else if (wantStrength && head.startsWith(qBase) && sameStrength) s = 86;
+    else if (head === qBase) s = wantStrength ? 55 : 88;
+    else if (qFull.length >= 4 && head.includes(qFull)) s = 70;
+    else if (head.startsWith(qBase)) s = 48;
+    else if (qBase.length >= 3 && full.includes(qBase)) s = 45;
+    else if (qFull.length >= 4 && full.includes(qFull)) s = 40;
+
+    if (s > bestScore) { bestScore = s; best = d; }
+  }
+  return bestScore >= 50 ? best : null;
 }

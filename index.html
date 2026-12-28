@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>모두의 재고장 — 사진으로 기록하는 약국 실재고 장부</title>
-  <meta name="description" content="알약 카운터 · 약장 재고를 사진과 촬영 시각으로 가볍게 기록하는 약국 실재고 장부 (프로토타입)">
+  <meta name="description" content="알약 카운터 · 약장 재고를 사진과 촬영 시각으로 가볍게 기록하는 약국 실재고 장부">
   <meta name="theme-color" content="#0F7E8C">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -109,23 +109,21 @@
         </div>
 
         <div class="save-foot">
-          <span class="staff-line" id="pillStaffLine"></span>
           <button type="button" class="btn btn-primary btn-big btn-save" id="pillSaveBtn">재고장에 저장</button>
         </div>
       </div>
     </section>
 
-    <!-- ===================== 탭 2 · 약장 재고 ===================== -->
+    <!-- ===================== 탭 2 · 약장 재고 (간소화: 사진 → 자동 인식 → 카드 → 저장) ===================== -->
     <section class="tab-panel" id="tab-shelf" role="tabpanel" aria-label="약장 재고" hidden>
       <div class="intro-card">
-        <p>약장 한 칸을 찍고 <b>가로 × 세로 × 높이</b>만 눌러 주세요. 완통 수는 자동으로 계산돼요.</p>
-        <p class="intro-sub">조제 중 리필한 카세트는 <b>영점 보류</b>로 따로 모아 둘 수 있어요.</p>
+        <p>약장 한 칸을 찍고 <b>사진에서 자동 인식</b>을 누르면 약품을 한 번에 찾아 드려요.</p>
+        <p class="intro-sub">가려진 곳만 <b>가로·세로·높이</b>로 고치면 돼요.</p>
       </div>
 
       <div class="card">
-        <h2 class="card-title"><span class="step-num">1</span>약장 사진</h2>
         <div class="photo-actions" id="shelfPhotoActions">
-          <button type="button" class="btn btn-primary btn-big" id="shelfCameraBtn">약장 사진 찍기</button>
+          <button type="button" class="btn btn-primary btn-big" id="shelfCameraBtn">사진 찍기</button>
           <button type="button" class="btn btn-outline btn-big" id="shelfGalleryBtn">앨범에서 고르기</button>
         </div>
         <div class="shelf-photo" id="shelfPhotoBox" hidden>
@@ -138,40 +136,66 @@
             </span>
           </div>
         </div>
-        <div class="field-block">
-          <label class="field-label" for="shelfArea">구역 · 칸</label>
-          <input type="text" id="shelfArea" class="input input-big" placeholder="예: 소화기 2번 칸" autocomplete="off">
-          <div class="area-chips" id="shelfAreaChips"></div>
-        </div>
+
+        <button type="button" class="btn btn-auto btn-big" id="shelfAutoBtn" disabled>
+          <span class="auto-icon" aria-hidden="true">✨</span> 사진에서 자동 인식
+        </button>
+        <p class="auto-hint" id="shelfAutoHint">설정 후 자동 인식 가능 (지금은 직접 검색 추가)</p>
+        <p class="auto-status" id="shelfAutoStatus" role="status" hidden></p>
+
+        <!-- 부가 입력은 접어서 숨김 (안 써도 저장 가능) -->
+        <details class="shelf-extra" id="shelfExtra">
+          <summary>＋ 위치·메모 추가 (선택)</summary>
+          <div class="shelf-extra-body">
+            <label class="field-label" for="shelfArea">구역 · 칸</label>
+            <input type="text" id="shelfArea" class="input" placeholder="예: 소화기 2번 칸" autocomplete="off">
+            <div class="area-chips" id="shelfAreaChips"></div>
+            <label class="field-label" for="shelfNote">메모</label>
+            <input type="text" id="shelfNote" class="input" placeholder="예: 아침 발주 전" autocomplete="off" maxlength="120">
+            <label class="field-label" for="shelfStaffInput">담당자 (선택)</label>
+            <input type="text" id="shelfStaffInput" class="input" placeholder="예: 홍길동 — 한 번 넣으면 기억해요" autocomplete="name" maxlength="20">
+          </div>
+        </details>
       </div>
 
       <div class="card">
-        <h2 class="card-title"><span class="step-num">2</span>품목 추가</h2>
+        <h2 class="card-title">품목 <span class="count-badge-inline" id="shelfItemCount">0</span></h2>
         <div class="search-wrap">
-          <input type="search" id="shelfDrugSearch" class="input input-big" placeholder="약품명 검색 (예: 가스터디정)" autocomplete="off" enterkeyhint="search">
+          <input type="search" id="shelfDrugSearch" class="input" placeholder="직접 추가: 약품명 검색" autocomplete="off" enterkeyhint="search">
           <ul class="suggest-list" id="shelfDrugList" role="listbox" aria-label="약품 검색 결과" hidden></ul>
         </div>
+        <div class="replace-bar" id="shelfReplaceBar" hidden>
+          <span id="shelfReplaceText"></span>
+          <button type="button" class="link-btn" id="shelfReplaceCancel">취소</button>
+        </div>
         <div class="shelf-items" id="shelfItems"></div>
-        <p class="empty-hint" id="shelfItemsEmpty">아직 추가한 품목이 없어요. 위에서 약품명을 검색해 추가해 주세요.</p>
+        <p class="empty-hint" id="shelfItemsEmpty">사진에서 자동 인식하거나, 위 검색으로 직접 추가하세요.</p>
       </div>
 
       <div class="card save-card">
-        <div class="save-foot">
-          <span class="staff-line" id="shelfStaffLine"></span>
-          <button type="button" class="btn btn-primary btn-big btn-save" id="shelfSaveBtn" disabled>약장 재고장에 저장</button>
-        </div>
+        <button type="button" class="btn btn-primary btn-big btn-save" id="shelfSaveBtn" disabled>재고장 저장</button>
       </div>
     </section>
 
     <!-- ===================== 탭 3 · 재고장 기록 ===================== -->
     <section class="tab-panel" id="tab-records" role="tabpanel" aria-label="재고장 기록" hidden>
-      <div class="card">
-        <h2 class="card-title">담당자</h2>
-        <div class="staff-row">
-          <input type="text" id="staffInput" class="input input-big" placeholder="이름을 넣어 주세요 (예: 담당 약사)" autocomplete="name" enterkeyhint="done">
-          <span class="staff-saved" id="staffSavedHint" hidden>저장됨</span>
+      <div class="card" id="syncCard">
+        <h2 class="card-title">공용 연결</h2>
+        <div class="sync-status">
+          <span class="sync-dot" id="syncDot" aria-hidden="true"></span>
+          <span id="syncStatusText">이 기기에만 저장 중</span>
         </div>
-        <p class="hint">한 번 넣으면 이 기기에 저장되어 모든 기록에 자동으로 들어가요.</p>
+        <p class="hint" id="syncHint"></p>
+        <p class="sync-pending" id="syncPending" hidden></p>
+        <div class="sync-code-row" id="syncCodeRow" hidden>
+          <input type="password" id="syncCodeInput" class="input" placeholder="약국 코드" autocomplete="off" enterkeyhint="done" aria-label="약국 코드">
+          <button type="button" class="btn btn-outline btn-mid" id="syncCodeBtn">연결</button>
+        </div>
+        <p class="field-error" id="syncCodeMsg" hidden></p>
+        <div class="sync-actions">
+          <button type="button" class="btn btn-outline btn-mid" id="syncRefreshBtn" hidden>지금 새로고침</button>
+          <button type="button" class="link-btn" id="syncChangeBtn" hidden>약국 코드 바꾸기</button>
+        </div>
       </div>
 
       <div class="card">
@@ -195,7 +219,7 @@
         <p>아직 저장된 기록이 없어요.</p>
         <p class="hint">알약 카운터나 약장 재고에서 저장하면 여기에 모여요.</p>
       </div>
-      <p class="footnote">프로토타입 · 기록은 이 기기에만 저장해요(외부 서버로 보내지 않아요). 원본 사진은 저장하지 않고, 약장 사진은 작은 미리보기만 남겨요.</p>
+      <p class="footnote" id="recordsFootnote">기록은 이 기기에만 저장해요(외부 서버로 보내지 않아요). 원본 사진은 저장하지 않고, 약장 사진은 작은 미리보기만 남겨요.</p>
     </section>
   </main>
 </div>

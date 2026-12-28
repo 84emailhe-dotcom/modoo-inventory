@@ -1,13 +1,16 @@
 // ============================================================
-// 모두의 재고장 — 앱 화면/로직 (프로토타입 · 이 기기 저장)
-//  탭 1 알약 카운터 · 탭 2 약장 재고 · 탭 3 재고장 기록
+// 모두의 재고장(모재) v2 — 앱 화면/로직
+//  탭 1 알약 카운터 · 탭 2 약장 재고(사진 → 자동 인식 → 카드 → 저장) · 탭 3 재고장 기록
+//  저장: 이 기기(IndexedDB) + (약국 코드가 있으면) Supabase 공용 재고장 자동 동기화
 // ============================================================
 import { analyzePills } from './counter.js';
 import { getPhotoTime } from './exif.js';
-import { loadDrugs, searchDrugs } from './drugs.js';
+import { loadDrugs, searchDrugs, matchDrugFromAI, drugCount } from './drugs.js';
+import { analyzeShelfPhoto, isAnalyzeReady } from './analyze.js';
 import {
   putRecord, getAllRecords, deleteRecord,
   getStaff, setStaff, getRecentAreas, pushRecentArea,
+  startSync, refreshNow, getSyncStatus, connectWithCode, isConfigured,
 } from './store.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -62,6 +65,7 @@ const state = {
   tab: 'counter',
   records: [],
   filter: 'all',
+  sync: null,
 };
 
 const cState = {
@@ -74,8 +78,10 @@ const cState = {
 };
 
 const sState = {
-  thumb: null, takenAt: null, takenSource: 'now',
+  thumb: null, photoData: null, takenAt: null, takenSource: 'now',
   items: [], nextId: 1,
+  autoBusy: false, autoStatus: null,
+  replaceId: null,
 };
 
 // ============================================================
@@ -113,6 +119,17 @@ function loadImageFromFile(file) {
 }
 
 function makeThumb(img, maxSide = 360, quality = 0.55) {
+  const w = img.naturalWidth, h = img.naturalHeight;
+  const s = Math.min(1, maxSide / Math.max(w, h));
+  const cw = Math.max(1, Math.round(w * s)), ch = Math.max(1, Math.round(h * s));
+  const c = document.createElement('canvas');
+  c.width = cw; c.height = ch;
+  c.getContext('2d').drawImage(img, 0, 0, cw, ch);
+  return c.toDataURL('image/jpeg', quality);
+}
+
+// 자동 인식용 사진: 긴 변 1024px · JPEG 0.8 → 보통 100~350KB (Edge Function 1MB 제한 안)
+function makeRecogDataUrl(img, maxSide = 1024, quality = 0.8) {
   const w = img.naturalWidth, h = img.naturalHeight;
   const s = Math.min(1, maxSide / Math.max(w, h));
   const cw = Math.max(1, Math.round(w * s)), ch = Math.max(1, Math.round(h * s));
@@ -259,7 +276,6 @@ function resetPillFlow() {
   $('#pillPhotoActions').hidden = false;
   $('#pillDrugChip').hidden = true;
   $('#pillDrugList').hidden = true;
-  $('#pillDrugChip').hidden = true;
   $('.search-wrap', $('#pillSaveCard')).hidden = false;
   $('#pillDrugSearch').value = '';
   setPillOpened(true);
@@ -414,22 +430,26 @@ async function savePillRecord() {
     savedAt: now.toISOString(),
     area: '',
     zeroState: null,
+    note: '',
     thumb: null,
   };
+  let res;
   try {
-    await putRecord(rec);
+    res = await putRecord(rec);
   } catch (e) {
     console.error(e);
     showToast('저장에 실패했어요. 다시 시도해 주세요.');
     return;
   }
   await refreshRecords();
-  showToast(`재고장에 저장했어요 · ${cState.drug.name} ${qty}정`, 2800);
+  showToast(res && res.pending
+    ? `이 기기에 저장했어요 · ${cState.drug.name} ${qty}정 (연결되면 자동으로 올라가요)`
+    : `재고장에 저장했어요 · ${cState.drug.name} ${qty}정`, 2800);
   resetPillFlow();
 }
 
 // ============================================================
-// 탭 2 · 약장 재고
+// 탭 2 · 약장 재고 (간소화)
 // ============================================================
 function parsePack(specText) {
   if (!specText) return null;
@@ -437,6 +457,14 @@ function parsePack(specText) {
   if (!m) return null;
   const n = parseInt(m[1].replace(/,/g, ''), 10);
   return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function guessUnit(specText) {
+  const s = String(specText || '');
+  if (s.includes('캡슐')) return '캡슐';
+  if (s.includes('포')) return '포';
+  if (s.includes('mL') || s.includes('ml') || s.includes('시럽')) return 'mL';
+  return '정';
 }
 
 function addShelfItem(drug) {
@@ -449,6 +477,8 @@ function addShelfItem(drug) {
     empty: 0,
     openQty: 0,
     zeroState: null,
+    auto: false, confidence: null, openBox: false, unmatched: false, visibleCount: null,
+    note: '',
   });
   renderShelfItems();
 }
@@ -505,141 +535,179 @@ function updateItemComputed(id) {
   card.querySelector('.open-unit').textContent = c.unit;
 }
 
+function buildShelfItemCard(it) {
+  const card = el('div', 'item-card');
+  card.dataset.id = String(it.id);
+  const c = itemComputed(it);
+
+  // 머리글
+  const head = el('div', 'item-head');
+  const title = el('div', 'item-title');
+  title.append(el('div', 'item-name', it.drug.name));
+  const subParts = [it.drug.code ? `보험코드 ${it.drug.code}` : '보험코드 미연결'];
+  if (it.auto && it.visibleCount) subParts.push(`앞줄 보이는 개수 ${it.visibleCount}개`);
+  title.append(el('div', 'item-sub', subParts.join(' · ')));
+
+  if (it.auto || it.unmatched || it.openBox) {
+    const badges = el('div', 'item-badges');
+    if (it.auto) badges.append(el('span', 'item-badge auto', `자동 인식 ${Math.round((it.confidence ?? 0.5) * 100)}%`));
+    if (it.auto && (it.confidence ?? 1) < 0.6) badges.append(el('span', 'item-badge warn', '확인 필요'));
+    if (it.openBox) badges.append(el('span', 'item-badge openbox', '열린 박스'));
+    if (it.unmatched) {
+      badges.append(el('span', 'item-badge danger', '약품 확인 필요'));
+      const rep = el('button', 'link-btn item-replace-btn', '약품 바꾸기');
+      rep.type = 'button';
+      rep.dataset.action = 'item-replace';
+      rep.dataset.id = String(it.id);
+      badges.append(rep);
+    }
+    title.append(badges);
+  }
+  head.append(title);
+
+  const del = el('button', 'item-del', '✕');
+  del.type = 'button';
+  del.dataset.action = 'item-del';
+  del.dataset.id = String(it.id);
+  del.setAttribute('aria-label', `${it.drug.name} 품목 빼기`);
+  head.append(del);
+  card.append(head);
+
+  if (it.note) card.append(el('div', 'item-note', it.note));
+
+  // 가로 × 세로 × 높이
+  const dims = el('div', 'dims-grid');
+  const dimDefs = [['w', '가로'], ['d', '세로'], ['h', '높이']];
+  for (const [key, label] of dimDefs) {
+    const dim = el('div', 'dim');
+    dim.append(el('div', 'dim-label', label));
+    const stepper = el('div', 'stepper');
+    const minus = el('button', 'step-btn', '−');
+    minus.type = 'button';
+    minus.dataset.action = 'dim-minus';
+    minus.dataset.dim = key;
+    minus.dataset.id = String(it.id);
+    minus.dataset.dimBtn = key;
+    minus.setAttribute('aria-label', `${label} 줄이기`);
+    minus.disabled = it[key] <= 1;
+    const val = el('div', 'step-val', String(it[key]));
+    val.dataset.dimVal = key;
+    const plus = el('button', 'step-btn', '+');
+    plus.type = 'button';
+    plus.dataset.action = 'dim-plus';
+    plus.dataset.dim = key;
+    plus.dataset.id = String(it.id);
+    plus.dataset.dimBtn = key;
+    plus.setAttribute('aria-label', `${label} 늘리기`);
+    stepper.append(minus, val, plus);
+    dim.append(stepper);
+    dims.append(dim);
+  }
+  card.append(dims);
+
+  // 완통 계산
+  const result = el('div', 'bottle-result');
+  const formula = el('div', 'bottle-formula');
+  formula.dataset.role = 'formula';
+  const totalBox = el('div', 'bottle-total');
+  totalBox.append(el('span', '', '완통'));
+  const bottlesB = el('b', '', String(c.bottles));
+  bottlesB.dataset.role = 'bottles';
+  totalBox.append(bottlesB, el('small', '', '통'));
+  result.append(formula, totalBox);
+  card.append(result);
+
+  // 빈자리 보정
+  const actions = el('div', 'bottle-actions');
+  const emptyAdd = el('button', 'empty-btn', '빈자리 −1');
+  emptyAdd.type = 'button';
+  emptyAdd.dataset.action = 'empty-add';
+  emptyAdd.dataset.id = String(it.id);
+  const emptySub = el('button', 'empty-reset', '빈자리 되돌리기');
+  emptySub.type = 'button';
+  emptySub.dataset.action = 'empty-sub';
+  emptySub.dataset.id = String(it.id);
+  const emptyInfo = el('span', 'empty-count');
+  emptyInfo.dataset.role = 'empty-info';
+  actions.append(emptyAdd, emptySub, emptyInfo);
+  card.append(actions);
+
+  // 개봉(낱알/PTP 잔여) — 큰 입력칸
+  const openRow = el('div', 'open-row' + (it.openBox ? ' attention' : ''));
+  const openId = `open_${it.id}`;
+  const openLabel = el('label', '', '개봉 (낱알 / PTP 잔여)');
+  openLabel.htmlFor = openId;
+  const openWrap = el('div', 'open-input-wrap');
+  const openInput = el('input', 'open-input');
+  openInput.type = 'text';
+  openInput.inputMode = 'numeric';
+  openInput.id = openId;
+  openInput.autocomplete = 'off';
+  openInput.value = String(it.openQty || 0);
+  openWrap.append(openInput, el('span', 'open-unit', c.unit));
+  openRow.append(openLabel, openWrap);
+  card.append(openRow);
+
+  // 부가 입력(규격 · ATC 카세트 리필 메모)은 접어서 숨김
+  const extra = document.createElement('details');
+  extra.className = 'item-extra';
+  const summary = el('summary', '', '＋ 규격 · 카세트 메모 (선택)');
+  extra.append(summary);
+  const extraBody = el('div', 'item-extra-body');
+
+  const specRow = el('div', 'item-spec-row');
+  const specId = `spec_${it.id}`;
+  const specLabel = el('label', '', '규격');
+  specLabel.htmlFor = specId;
+  const specInput = el('input', 'spec-input');
+  specInput.type = 'text';
+  specInput.id = specId;
+  specInput.value = it.specText;
+  specInput.placeholder = '예: 100정/병';
+  specInput.autocomplete = 'off';
+  specRow.append(specLabel, specInput);
+  extraBody.append(specRow);
+
+  const zeroRow = el('div', 'zero-row');
+  zeroRow.append(el('div', 'zero-label', 'ATC 카세트 리필 메모'));
+  const zeroBtns = el('div', 'zero-btns');
+  const okBtn = el('button', 'zero-btn', '비어서 리필 · 영점 OK');
+  okBtn.type = 'button';
+  okBtn.dataset.action = 'zero-ok';
+  okBtn.dataset.id = String(it.id);
+  okBtn.setAttribute('aria-pressed', 'false');
+  const holdBtn = el('button', 'zero-btn', '조제 중 리필 · 영점 보류');
+  holdBtn.type = 'button';
+  holdBtn.dataset.action = 'zero-hold';
+  holdBtn.dataset.id = String(it.id);
+  holdBtn.setAttribute('aria-pressed', 'false');
+  zeroBtns.append(okBtn, holdBtn);
+  zeroRow.append(zeroBtns);
+  extraBody.append(zeroRow);
+
+  extra.append(extraBody);
+  card.append(extra);
+
+  return card;
+}
+
 function renderShelfItems() {
   const box = $('#shelfItems');
   box.textContent = '';
   for (const it of sState.items) {
-    const card = el('div', 'item-card');
-    card.dataset.id = String(it.id);
-    const c = itemComputed(it);
-
-    // 머리글
-    const head = el('div', 'item-head');
-    const title = el('div', 'item-title');
-    title.append(el('div', 'item-name', it.drug.name));
-    title.append(el('div', 'item-sub', `보험코드 ${it.drug.code}`));
-    head.append(title);
-    const del = el('button', 'item-del', '✕');
-    del.type = 'button';
-    del.dataset.action = 'item-del';
-    del.dataset.id = String(it.id);
-    del.setAttribute('aria-label', `${it.drug.name} 품목 빼기`);
-    head.append(del);
-    card.append(head);
-
-    // 규격
-    const specRow = el('div', 'item-spec-row');
-    const specLabel = el('label', '', '규격');
-    const specId = `spec_${it.id}`;
-    specLabel.htmlFor = specId;
-    const specInput = el('input', 'spec-input');
-    specInput.type = 'text';
-    specInput.id = specId;
-    specInput.value = it.specText;
-    specInput.placeholder = '예: 100정/병';
-    specInput.autocomplete = 'off';
-    specRow.append(specLabel, specInput);
-    card.append(specRow);
-
-    // 가로 × 세로 × 높이
-    const dims = el('div', 'dims-grid');
-    const dimDefs = [['w', '가로'], ['d', '세로'], ['h', '높이']];
-    for (const [key, label] of dimDefs) {
-      const dim = el('div', 'dim');
-      dim.append(el('div', 'dim-label', label));
-      const stepper = el('div', 'stepper');
-      const minus = el('button', 'step-btn', '−');
-      minus.type = 'button';
-      minus.dataset.action = 'dim-minus';
-      minus.dataset.dim = key;
-      minus.dataset.id = String(it.id);
-      minus.dataset.dimBtn = key;
-      minus.setAttribute('aria-label', `${label} 줄이기`);
-      minus.disabled = it[key] <= 1;
-      const val = el('div', 'step-val', String(it[key]));
-      val.dataset.dimVal = key;
-      const plus = el('button', 'step-btn', '+');
-      plus.type = 'button';
-      plus.dataset.action = 'dim-plus';
-      plus.dataset.dim = key;
-      plus.dataset.id = String(it.id);
-      plus.dataset.dimBtn = key;
-      plus.setAttribute('aria-label', `${label} 늘리기`);
-      stepper.append(minus, val, plus);
-      dim.append(stepper);
-      dims.append(dim);
-    }
-    card.append(dims);
-
-    // 완통 계산
-    const result = el('div', 'bottle-result');
-    const formula = el('div', 'bottle-formula');
-    formula.dataset.role = 'formula';
-    const totalBox = el('div', 'bottle-total');
-    totalBox.append(el('span', '', '완통'));
-    const bottlesB = el('b', '', String(c.bottles));
-    bottlesB.dataset.role = 'bottles';
-    totalBox.append(bottlesB, el('small', '', '통'));
-    result.append(formula, totalBox);
-    card.append(result);
-
-    // 빈자리 보정
-    const actions = el('div', 'bottle-actions');
-    const emptyAdd = el('button', 'empty-btn', '빈자리 −1');
-    emptyAdd.type = 'button';
-    emptyAdd.dataset.action = 'empty-add';
-    emptyAdd.dataset.id = String(it.id);
-    const emptySub = el('button', 'empty-reset', '빈자리 되돌리기');
-    emptySub.type = 'button';
-    emptySub.dataset.action = 'empty-sub';
-    emptySub.dataset.id = String(it.id);
-    const emptyInfo = el('span', 'empty-count');
-    emptyInfo.dataset.role = 'empty-info';
-    actions.append(emptyAdd, emptySub, emptyInfo);
-    card.append(actions);
-
-    // 개봉(낱알/PTP 잔여)
-    const openRow = el('div', 'open-row');
-    const openId = `open_${it.id}`;
-    const openLabel = el('label', '', '개봉 (낱알 / PTP 잔여)');
-    openLabel.htmlFor = openId;
-    const openWrap = el('div', 'open-input-wrap');
-    const openInput = el('input', 'open-input');
-    openInput.type = 'text';
-    openInput.inputMode = 'numeric';
-    openInput.id = openId;
-    openInput.autocomplete = 'off';
-    openInput.value = String(it.openQty || 0);
-    openWrap.append(openInput, el('span', 'open-unit', it.drug.unit || '정'));
-    openRow.append(openLabel, openWrap);
-    card.append(openRow);
-
-    // ATC 카세트 리필 메모
-    const zeroRow = el('div', 'zero-row');
-    zeroRow.append(el('div', 'zero-label', 'ATC 카세트 리필 메모'));
-    const zeroBtns = el('div', 'zero-btns');
-    const okBtn = el('button', 'zero-btn', '비어서 리필 · 영점 OK');
-    okBtn.type = 'button';
-    okBtn.dataset.action = 'zero-ok';
-    okBtn.dataset.id = String(it.id);
-    okBtn.setAttribute('aria-pressed', 'false');
-    const holdBtn = el('button', 'zero-btn', '조제 중 리필 · 영점 보류');
-    holdBtn.type = 'button';
-    holdBtn.dataset.action = 'zero-hold';
-    holdBtn.dataset.id = String(it.id);
-    holdBtn.setAttribute('aria-pressed', 'false');
-    zeroBtns.append(okBtn, holdBtn);
-    zeroRow.append(zeroBtns);
-    card.append(zeroRow);
-
-    box.append(card);
+    box.append(buildShelfItemCard(it));
     updateItemComputed(it.id);
   }
-  const empty = sState.items.length === 0;
+  const count = sState.items.length;
+  const empty = count === 0;
   $('#shelfItemsEmpty').hidden = !empty;
+  $('.search-wrap', $('#tab-shelf')).hidden = false;
+  const countBadge = $('#shelfItemCount');
+  if (countBadge) countBadge.textContent = String(count);
   const saveBtn = $('#shelfSaveBtn');
   saveBtn.disabled = empty;
-  saveBtn.textContent = empty ? '약장 재고장에 저장' : `약장 재고장에 저장 (${sState.items.length}품목)`;
+  saveBtn.textContent = empty ? '재고장 저장' : `재고장 저장 (${count}품목)`;
+  updateReplaceBar();
 }
 
 function onShelfItemsClick(ev) {
@@ -651,7 +719,15 @@ function onShelfItemsClick(ev) {
   const action = btn.dataset.action;
   if (action === 'item-del') {
     sState.items = sState.items.filter((x) => x.id !== id);
+    if (sState.replaceId === id) sState.replaceId = null;
     renderShelfItems();
+    return;
+  }
+  if (action === 'item-replace') {
+    sState.replaceId = id;
+    updateReplaceBar();
+    $('#shelfDrugSearch').scrollIntoView({ block: 'center', behavior: 'smooth' });
+    setTimeout(() => $('#shelfDrugSearch').focus(), 60);
     return;
   }
   if (action === 'dim-minus' || action === 'dim-plus') {
@@ -701,6 +777,151 @@ function onShelfItemsInput(ev) {
   }
 }
 
+function updateReplaceBar() {
+  const bar = $('#shelfReplaceBar');
+  if (!bar) return;
+  const it = sState.replaceId != null ? getItem(sState.replaceId) : null;
+  if (!it) { bar.hidden = true; return; }
+  $('#shelfReplaceText').textContent = `「${it.drug.name}」을(를) 바꿀 약품을 검색해 주세요`;
+  bar.hidden = false;
+}
+
+// ---------- 약장 사진 · 자동 인식 ----------
+function setAutoStatus(text, kind) {
+  const box = $('#shelfAutoStatus');
+  if (!box) return;
+  if (!text) { box.hidden = true; box.textContent = ''; return; }
+  box.textContent = text;
+  box.className = 'auto-status' + (kind ? ' ' + kind : '');
+  box.hidden = false;
+}
+
+function updateAutoButton() {
+  const btn = $('#shelfAutoBtn');
+  const hint = $('#shelfAutoHint');
+  if (!btn) return;
+  const ready = isAnalyzeReady();
+  const hasPhoto = !!sState.photoData;
+
+  if (sState.autoBusy) {
+    btn.disabled = true;
+    btn.textContent = '';
+    const sp = el('span', 'spinner spinner-light');
+    sp.setAttribute('aria-hidden', 'true');
+    btn.append(sp, document.createTextNode(' 사진에서 약품 찾는 중…'));
+    hint.hidden = true;
+    return;
+  }
+  btn.textContent = '';
+  const icon = el('span', 'auto-icon', '✨');
+  icon.setAttribute('aria-hidden', 'true');
+  btn.append(icon, document.createTextNode(' 사진에서 자동 인식'));
+
+  if (!ready) {
+    btn.disabled = true;
+    hint.textContent = '설정 후 자동 인식 가능 (지금은 직접 검색 추가)';
+    hint.hidden = false;
+  } else if (!hasPhoto) {
+    btn.disabled = true;
+    hint.textContent = '약장 사진을 먼저 찍으면 사진 속 약품을 한 번에 찾아 드려요.';
+    hint.hidden = false;
+  } else {
+    btn.disabled = false;
+    hint.hidden = true;
+  }
+}
+
+function applyRecognizedItems(items) {
+  let matchedCount = 0;
+  let unmatchedCount = 0;
+  let added = 0;
+  for (const it of items) {
+    const name = String((it && it.drug_name) || '').trim();
+    if (name.length < 2) continue;
+    const match = matchDrugFromAI(it);
+    let drug;
+    let unmatched = false;
+    if (match) {
+      drug = match;
+      matchedCount++;
+    } else {
+      unmatched = true;
+      unmatchedCount++;
+      const spec = String(it.pack_size || '').trim();
+      drug = { code: '', name: name.slice(0, 120), spec: spec || '1', unit: guessUnit(spec), specText: spec || '' };
+    }
+    const visible = Math.min(20, Math.max(1, parseInt(it.visible_count, 10) || 1));
+    const packSize = String(it.pack_size || '').trim();
+    const specText = packSize || drug.specText || '';
+    const conf = (typeof it.confidence === 'number' && Number.isFinite(it.confidence)) ? it.confidence : 0.5;
+    const noteBits = [`자동 인식 ${Math.round(conf * 100)}%`];
+    if (it.has_open_box) noteBits.push('열린 박스');
+    if (it.note) noteBits.push(String(it.note).slice(0, 60));
+    if (unmatched) noteBits.push('약품 수동 확인 필요');
+
+    sState.items.push({
+      id: sState.nextId++,
+      drug,
+      specText,
+      w: visible, d: 1, h: 1,
+      empty: 0,
+      openQty: 0,
+      zeroState: null,
+      auto: true,
+      confidence: conf,
+      openBox: !!it.has_open_box,
+      unmatched,
+      visibleCount: visible,
+      note: noteBits.join(' · '),
+    });
+    added++;
+  }
+  renderShelfItems();
+  return { added, matchedCount, unmatchedCount };
+}
+
+async function runShelfAutoRecognize() {
+  if (sState.autoBusy) return;
+  if (!isAnalyzeReady()) {
+    showToast('설정 후 자동 인식 가능 (지금은 직접 검색 추가)');
+    return;
+  }
+  if (!sState.photoData) {
+    showToast('먼저 약장 사진을 찍어 주세요.');
+    return;
+  }
+  sState.autoBusy = true;
+  setAutoStatus('사진에서 약품을 찾는 중… (보통 5~15초)', 'busy');
+  updateAutoButton();
+  try {
+    await ensureDrugsLoaded();
+    const res = await analyzeShelfPhoto({
+      image: sState.photoData,
+      area: ($('#shelfArea').value || '').trim(),
+    });
+    const items = (res && Array.isArray(res.items)) ? res.items : [];
+    if (!items.length) {
+      setAutoStatus('사진에서 약을 찾지 못했어요. 약이 잘 보이게 다시 찍어 보세요.', 'warn');
+      return;
+    }
+    const r = applyRecognizedItems(items);
+    if (!r.added) {
+      setAutoStatus('사진에서 약을 찾지 못했어요. 약이 잘 보이게 다시 찍어 보세요.', 'warn');
+      return;
+    }
+    setAutoStatus(
+      `${r.added}품목을 찾았어요${r.unmatchedCount ? ` · ${r.unmatchedCount}품목은 약품 확인 필요` : ''}. 가려진 곳만 고쳐 주세요.`,
+      r.unmatchedCount ? 'warn' : 'ok',
+    );
+    showToast(`사진에서 ${r.added}품목을 한 번에 찾았어요`, 3000);
+  } catch (err) {
+    setAutoStatus((err && err.message) ? err.message : '자동 인식에 실패했어요. 잠시 후 다시 시도해 주세요.', 'error');
+  } finally {
+    sState.autoBusy = false;
+    updateAutoButton();
+  }
+}
+
 async function handleShelfFile(file) {
   if (!file) return;
   let loaded;
@@ -716,23 +937,33 @@ async function handleShelfFile(file) {
   } catch (_) {
     sState.thumb = null;
   }
+  try {
+    sState.photoData = makeRecogDataUrl(loaded.img);
+  } catch (_) {
+    sState.photoData = null;
+  }
   URL.revokeObjectURL(loaded.url);
   sState.takenAt = info.takenAt;
   sState.takenSource = info.source;
+  setAutoStatus(null);
   $('#shelfPhotoImg').src = sState.thumb || '';
   $('#shelfPhotoTime').textContent =
     `촬영 시각 ${fmtTime(sState.takenAt)} · ${info.source === 'exif' ? '사진 정보(EXIF)' : '지금 시각'}`;
   $('#shelfPhotoBox').hidden = false;
   $('#shelfPhotoActions').hidden = true;
+  updateAutoButton();
 }
 
 function clearShelfPhoto() {
   sState.thumb = null;
+  sState.photoData = null;
   sState.takenAt = null;
   sState.takenSource = 'now';
+  setAutoStatus(null);
   $('#shelfPhotoImg').removeAttribute('src');
   $('#shelfPhotoBox').hidden = true;
   $('#shelfPhotoActions').hidden = false;
+  updateAutoButton();
 }
 
 function renderAreaChips() {
@@ -748,8 +979,14 @@ function renderAreaChips() {
 
 function resetShelfFlow() {
   sState.items = [];
+  sState.nextId = 1;
+  sState.replaceId = null;
+  sState.autoBusy = false;
   clearShelfPhoto();
   $('#shelfArea').value = '';
+  $('#shelfNote').value = '';
+  const extra = $('#shelfExtra');
+  if (extra) extra.open = false;
   $('#shelfDrugSearch').value = '';
   $('#shelfDrugList').hidden = true;
   renderShelfItems();
@@ -761,17 +998,21 @@ async function saveShelfRecords() {
   const savedAt = now.toISOString();
   const takenAt = sState.takenAt ? toDate(sState.takenAt).toISOString() : savedAt;
   const area = ($('#shelfArea').value || '').trim();
-  const staff = getStaff();
+  const userMemo = ($('#shelfNote').value || '').trim();
+  const staff = (($('#shelfStaffInput') && $('#shelfStaffInput').value) || getStaff() || '').trim().slice(0, 20);
+  if (staff) setStaff(staff);
   const groupId = `g_${now.getTime()}_${Math.random().toString(36).slice(2, 6)}`;
   let saved = 0;
+  let pending = 0;
   for (let i = 0; i < sState.items.length; i++) {
     const it = sState.items[i];
     const c = itemComputed(it);
+    const note = [it.note, userMemo].filter(Boolean).join(' · ').slice(0, 300);
     const rec = {
       id: `r_${now.getTime() + i}_${Math.random().toString(36).slice(2, 7)}`,
       kind: 'shelf',
       groupId,
-      drugCode: it.drug.code,
+      drugCode: it.drug.code || '',
       drugName: it.drug.name,
       spec: it.specText || '',
       width: it.w, depth: it.d, height: it.h,
@@ -786,20 +1027,26 @@ async function saveShelfRecords() {
       takenAt, takenSource: sState.takenSource,
       savedAt,
       area,
+      note,
       thumb: i === 0 ? (sState.thumb || null) : null,
     };
     try {
-      await putRecord(rec);
+      const res = await putRecord(rec);
       saved++;
+      if (res && res.pending) pending++;
     } catch (e) {
       console.error(e);
     }
   }
   if (saved === 0) { showToast('저장에 실패했어요. 다시 시도해 주세요.'); return; }
-  pushRecentArea(area);
-  renderAreaChips();
+  if (area) {
+    pushRecentArea(area);
+    renderAreaChips();
+  }
   await refreshRecords();
-  showToast(`약장 재고 ${saved}품목을 저장했어요`, 2800);
+  showToast(pending
+    ? `약장 재고 ${saved}품목을 이 기기에 저장했어요 · ${pending}건은 연결되면 자동으로 올라가요`
+    : `약장 재고 ${saved}품목을 저장했어요`, 3000);
   resetShelfFlow();
 }
 
@@ -885,11 +1132,15 @@ function buildRecordCard(r) {
   }
   card.append(stats);
 
+  if (r.note) card.append(el('div', 'rec-note', r.note));
+
   const meta = el('div', 'rec-meta');
-  const staffM = el('span');
-  staffM.append(document.createTextNode('담당자 '));
-  staffM.append(el('b', '', r.staff || '미입력'));
-  meta.append(staffM);
+  if (r.staff) {
+    const staffM = el('span');
+    staffM.append(document.createTextNode('담당자 '));
+    staffM.append(el('b', '', r.staff));
+    meta.append(staffM);
+  }
   if (r.area) {
     const areaM = el('span');
     areaM.append(document.createTextNode('구역 '));
@@ -949,6 +1200,8 @@ function buildCsv(records) {
     const isPill = r.kind === 'pill';
     const zero = r.zeroState === 'ok' ? '영점 OK' : r.zeroState === 'hold' ? '영점 보류' : '';
     const adj = (r.qty || 0) - (r.detectedQty || 0);
+    const packNote = (!isPill && r.packSize) ? `1통 ${r.packSize}${r.unit || ''}` : '';
+    const memo = [packNote, r.note || ''].filter(Boolean).join(' · ');
     const row = isPill
       ? [
         '알약 카운터', fmtDateTimeLocal(r.savedAt), fmtDateTimeLocal(r.takenAt),
@@ -956,14 +1209,14 @@ function buildCsv(records) {
         '', '', '', '', '', r.staff || '', r.area || '',
         r.qty, r.detectedQty,
         r.opened ? '개봉(낱알)' : '미개봉(통째)',
-        `손보정 ${adj > 0 ? '+' + adj : adj}`,
+        r.note || `손보정 ${adj > 0 ? '+' + adj : adj}`,
       ]
       : [
         '약장 재고', fmtDateTimeLocal(r.savedAt), fmtDateTimeLocal(r.takenAt),
         r.drugName, r.drugCode, r.spec, r.fullBottles, r.openQty || 0,
         r.totalQty === null || r.totalQty === undefined ? '' : r.totalQty,
         r.width, r.depth, r.height, r.empty || 0, zero, r.staff || '', r.area || '',
-        '', '', '', r.packSize ? `1통 ${r.packSize}${r.unit || ''}` : '',
+        '', '', '', memo,
       ];
     lines.push(row.map(csvCell).join(','));
   }
@@ -997,7 +1250,7 @@ function exportJson() {
   });
   const payload = {
     app: '모두의 재고장',
-    version: 1,
+    version: 2,
     exportedAt: new Date().toISOString(),
     count: records.length,
     records,
@@ -1006,27 +1259,119 @@ function exportJson() {
   showToast(`${records.length}건을 JSON으로 내보냈어요`);
 }
 
-function renderStaffLines() {
-  const name = getStaff();
-  for (const id of ['pillStaffLine', 'shelfStaffLine']) {
-    const box = $('#' + id);
-    if (!box) continue;
-    box.textContent = '';
-    if (name) {
-      box.append(document.createTextNode('담당자 '));
-      box.append(el('b', '', name));
-      box.append(document.createTextNode(' '));
-      const btn = el('button', 'link-btn', '바꾸기');
-      btn.type = 'button';
-      btn.dataset.gotoStaff = '1';
-      box.append(btn);
+// ============================================================
+// 공용 연결 상태 카드
+// ============================================================
+function renderSyncCard(st) {
+  const s = st || getSyncStatus();
+  if (!s) return;
+  state.sync = s;
+  const dot = $('#syncDot');
+  const text = $('#syncStatusText');
+  const hint = $('#syncHint');
+  const pending = $('#syncPending');
+  const codeRow = $('#syncCodeRow');
+  const msg = $('#syncCodeMsg');
+  const refreshBtn = $('#syncRefreshBtn');
+  const changeBtn = $('#syncChangeBtn');
+  const foot = $('#recordsFootnote');
+
+  const errCode = s.error ? s.error.code : null;
+  dot.className = 'sync-dot';
+  refreshBtn.hidden = true;
+  changeBtn.hidden = true;
+
+  if (s.mode === 'unconfigured') {
+    dot.classList.add('off');
+    text.textContent = '이 기기에만 저장 중';
+    hint.textContent = '지금은 이 폰에만 저장돼요. 공용 설정(js/config.js)이 끝나면 약국 코드 하나로 직원 폰이 모두 같은 재고장을 씁니다.';
+    codeRow.hidden = true;
+    msg.hidden = true;
+  } else if (s.mode === 'need-code') {
+    dot.classList.add('warn');
+    text.textContent = '공용 연결 준비됨 — 약국 코드를 넣어 주세요';
+    hint.textContent = '약국 코드는 대표님이 Supabase에서 정한 코드예요. 한 번 넣으면 이 폰에만 기억해요.';
+    codeRow.hidden = false;
+    msg.hidden = true;
+  } else if (s.mode === 'connecting') {
+    dot.classList.add('warn');
+    text.textContent = '공용 재고장에 연결하는 중…';
+    hint.textContent = errCode === 'offline' ? '오프라인 상태예요. 인터넷이 연결되면 자동으로 이어서 맞춰요.' : '잠시만 기다려 주세요.';
+    codeRow.hidden = true;
+    msg.hidden = true;
+  } else if (s.mode === 'blocked') {
+    dot.classList.add('err');
+    text.textContent = errCode === 'bad-code' ? '약국 코드가 맞지 않아요' : '공용 재고장 테이블이 아직 없어요';
+    hint.textContent = s.error ? s.error.message : '';
+    codeRow.hidden = errCode !== 'bad-code';
+    if (errCode === 'bad-code') msg.hidden = true;
+  } else if (s.mode === 'remote') {
+    if (errCode === 'offline') {
+      dot.classList.add('warn');
+      text.textContent = '오프라인 — 이 기기에 저장 중';
+      hint.textContent = '인터넷이 연결되면 자동으로 공용 재고장과 맞춰요.';
+    } else if (errCode) {
+      dot.classList.add('err');
+      text.textContent = '공용 연결에 문제가 있어요';
+      hint.textContent = s.error.message;
     } else {
-      box.append(document.createTextNode('담당자 미입력 · '));
-      const btn = el('button', 'link-btn', '이름 넣기');
-      btn.type = 'button';
-      btn.dataset.gotoStaff = '1';
-      box.append(btn);
+      dot.classList.add('ok');
+      text.textContent = '공용 재고장 연결됨';
+      hint.textContent = `다른 직원이 저장하면 자동으로 보여요 · 마지막 확인 ${s.lastSyncAt ? fmtTime(s.lastSyncAt) : '—'}`;
     }
+    codeRow.hidden = true;
+    refreshBtn.hidden = false;
+    changeBtn.hidden = false;
+    msg.hidden = true;
+  }
+
+  const pend = (s.pendingRecords || 0) + (s.tombstones || 0);
+  if (pend > 0) {
+    pending.hidden = false;
+    pending.textContent = `아직 못 올린 항목 ${pend}건 — 연결되면 자동으로 올라가요`;
+  } else {
+    pending.hidden = true;
+  }
+
+  if (foot) {
+    foot.textContent = s.mode === 'remote'
+      ? '공용 재고장 · 약국 직원 모두가 같은 기록을 봐요. 원본 사진은 저장하지 않고, 약장 사진은 작은 미리보기만 남겨요.'
+      : '기록은 이 기기에만 저장해요. 원본 사진은 저장하지 않고, 약장 사진은 작은 미리보기만 남겨요.';
+  }
+}
+
+async function onConnectClick() {
+  const input = $('#syncCodeInput');
+  const msg = $('#syncCodeMsg');
+  const btn = $('#syncCodeBtn');
+  const code = (input.value || '').trim();
+  if (!code) {
+    msg.textContent = '약국 코드를 입력해 주세요.';
+    msg.className = 'field-error';
+    msg.hidden = false;
+    input.focus();
+    return;
+  }
+  btn.disabled = true;
+  const prev = btn.textContent;
+  btn.textContent = '확인 중…';
+  msg.hidden = true;
+  let res;
+  try {
+    res = await connectWithCode(code);
+  } catch (_) {
+    res = { ok: false, message: '약국 코드를 확인하지 못했어요. 잠시 후 다시 시도해 주세요.' };
+  }
+  btn.disabled = false;
+  btn.textContent = prev || '연결';
+  if (res.ok) {
+    input.value = '';
+    msg.hidden = true;
+    showToast('공용 재고장에 연결됐어요');
+  } else {
+    msg.textContent = res.message;
+    msg.className = 'field-error';
+    msg.hidden = false;
   }
 }
 
@@ -1044,15 +1389,6 @@ function bindEvents() {
   // 탭
   $$('.view-tab').forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
-  });
-  document.addEventListener('click', (ev) => {
-    const g = ev.target.closest('[data-goto-staff]');
-    if (g) {
-      switchTab('records');
-      const si = $('#staffInput');
-      si.focus();
-      si.scrollIntoView({ block: 'center', behavior: 'smooth' });
-    }
   });
 
   // ---- 알약 카운터 ----
@@ -1085,32 +1421,52 @@ function bindEvents() {
     const f = ev.target.files && ev.target.files[0];
     if (f) handleShelfFile(f);
   });
+  $('#shelfAutoBtn').addEventListener('click', runShelfAutoRecognize);
   $('#shelfAreaChips').addEventListener('click', (ev) => {
     const chip = ev.target.closest('.area-chip');
     if (!chip) return;
     $('#shelfArea').value = chip.dataset.area || '';
     $('#shelfArea').focus();
   });
+  const staffInput = $('#shelfStaffInput');
+  if (staffInput) {
+    staffInput.value = getStaff();
+    staffInput.addEventListener('input', () => setStaff(staffInput.value));
+  }
+  $('#shelfReplaceCancel').addEventListener('click', () => {
+    sState.replaceId = null;
+    updateReplaceBar();
+  });
   attachAutocomplete({
     input: $('#shelfDrugSearch'),
     list: $('#shelfDrugList'),
-    onSelect: (d) => addShelfItem(d),
+    onSelect: (d) => {
+      if (sState.replaceId != null) {
+        const it = getItem(sState.replaceId);
+        sState.replaceId = null;
+        if (it) {
+          it.drug = d;
+          if (!it.specText || it.unmatched) it.specText = d.specText || it.specText;
+          it.unmatched = false;
+          if (it.note) {
+            it.note = it.note
+              .replace(/ · 약품 수동 확인 필요/g, '')
+              .replace(/약품 수동 확인 필요 · /g, '')
+              .replace(/^약품 수동 확인 필요$/, '');
+          }
+          renderShelfItems();
+          showToast(`${d.name}(으)로 바꿨어요`);
+          return;
+        }
+      }
+      addShelfItem(d);
+    },
   });
   $('#shelfItems').addEventListener('click', onShelfItemsClick);
   $('#shelfItems').addEventListener('input', onShelfItemsInput);
   $('#shelfSaveBtn').addEventListener('click', saveShelfRecords);
 
   // ---- 재고장 기록 ----
-  const staffInput = $('#staffInput');
-  staffInput.value = getStaff();
-  staffInput.addEventListener('input', () => {
-    setStaff(staffInput.value);
-    renderStaffLines();
-    const hint = $('#staffSavedHint');
-    hint.hidden = false;
-    clearTimeout(staffInput._t);
-    staffInput._t = setTimeout(() => { hint.hidden = true; }, 1400);
-  });
   $('#recordFilters').addEventListener('click', (ev) => {
     const b = ev.target.closest('.filter-chip');
     if (!b) return;
@@ -1128,6 +1484,21 @@ function bindEvents() {
   });
   $('#exportCsvBtn').addEventListener('click', exportCsv);
   $('#exportJsonBtn').addEventListener('click', exportJson);
+
+  // ---- 공용 연결 ----
+  $('#syncCodeBtn').addEventListener('click', onConnectClick);
+  $('#syncCodeInput').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') { ev.preventDefault(); onConnectClick(); }
+  });
+  $('#syncRefreshBtn').addEventListener('click', async () => {
+    const st = await refreshNow();
+    showToast(st && st.error ? st.error.message : '공용 재고장과 맞췄어요');
+  });
+  $('#syncChangeBtn').addEventListener('click', () => {
+    const row = $('#syncCodeRow');
+    row.hidden = false;
+    $('#syncCodeInput').focus();
+  });
 
   // 창 크기 바뀌면 캔버스 다시 그리기
   let resizeT = null;
@@ -1163,12 +1534,20 @@ function bindEvents() {
 // ============================================================
 async function init() {
   bindEvents();
-  renderStaffLines();
   renderAreaChips();
   renderShelfItems();
+  updateAutoButton();
   await refreshRecords();
-  // 약품 목록은 첫 검색 때 불러오지만, 미리 받아 두면 자동완성이 빨라집니다
   ensureDrugsLoaded();
+
+  // 공용 동기화 시작 (약국 코드가 없으면 로컬 전용으로 안전하게 동작)
+  startSync({
+    onChange: () => { refreshRecords(); },
+    onStatus: (st) => {
+      renderSyncCard(st);
+      updateAutoButton();
+    },
+  });
 
   if ('serviceWorker' in navigator) {
     const registerSW = () => {
@@ -1185,6 +1564,13 @@ async function init() {
     shelf: sState,
     getDots: () => cState.dots.map((d) => ({ x: d.x, y: d.y, r: d.r, kind: d.kind })),
     analyzePills,
+    matchDrugFromAI,
+    drugCount,
+    isConfigured,
+    refreshNow,
+    getSyncStatus,
+    connectWithCode,
+    runShelfAutoRecognize,
   };
 }
 

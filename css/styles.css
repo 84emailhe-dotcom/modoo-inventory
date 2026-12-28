@@ -612,6 +612,119 @@ main {
 }
 @keyframes toast-in { from { opacity: 0; transform: translate(-50%, 8px); } to { opacity: 1; transform: translate(-50%, 0); } }
 
+/* ============================================================
+   v2 — 사진 자동 인식 · 간소화된 약장 재고 · 공용 연결
+   ============================================================ */
+
+/* 자동 인식 큰 버튼 */
+.btn-auto {
+  width: 100%;
+  min-height: 58px;
+  margin-top: 12px;
+  font-size: 17.5px;
+  border: 0;
+  border-radius: var(--radius);
+  background: linear-gradient(135deg, #0E7A88, #0A6470);
+  color: #fff;
+  box-shadow: 0 6px 16px rgba(10, 100, 112, .26);
+}
+.btn-auto:active { background: #084E58; }
+.btn-auto .auto-icon { font-size: 19px; line-height: 1; }
+.spinner-light { border-color: rgba(255, 255, 255, .4); border-top-color: #fff; }
+.auto-hint {
+  font-size: 12.5px; color: var(--muted); text-align: center;
+  margin-top: 8px; line-height: 1.45;
+}
+.auto-status {
+  margin-top: 9px; padding: 9px 11px; border-radius: 12px;
+  font-size: 13px; font-weight: 700; line-height: 1.45;
+  background: var(--accent-soft-2); border: 1px solid var(--accent-line); color: var(--accent-deep);
+}
+.auto-status.busy { background: var(--accent-soft); }
+.auto-status.ok { background: var(--pill-green-soft); border-color: #BFE3D3; color: var(--pill-green-dark); }
+.auto-status.warn { background: var(--amber-soft); border-color: var(--amber-line); color: var(--amber-dark); }
+.auto-status.error { background: var(--danger-soft); border-color: #F3C6C6; color: var(--danger); }
+
+/* 접어 둔 부가 입력 (＋ 위치·메모 추가 / ＋ 규격·카세트 메모) */
+details.shelf-extra {
+  margin-top: 13px; border-top: 1px dashed var(--line-strong); padding-top: 3px;
+}
+details.shelf-extra > summary,
+details.item-extra > summary {
+  list-style: none; cursor: pointer; -webkit-tap-highlight-color: transparent;
+  font-size: 13.5px; font-weight: 800; color: var(--accent-dark);
+  padding: 9px 2px; min-height: 40px; display: flex; align-items: center;
+}
+details.shelf-extra > summary::-webkit-details-marker,
+details.item-extra > summary::-webkit-details-marker { display: none; }
+details.shelf-extra[open] > summary,
+details.item-extra[open] > summary { color: var(--accent-deep); }
+.shelf-extra-body { display: flex; flex-direction: column; gap: 4px; padding: 2px 0 4px; }
+.shelf-extra-body .field-label { margin-top: 7px; }
+.shelf-extra-body .field-label:first-child { margin-top: 0; }
+
+details.item-extra { border-top: 1px dashed var(--line-strong); padding-top: 1px; margin-top: -2px; }
+details.item-extra > summary { font-size: 12.5px; color: var(--muted); min-height: 36px; padding: 7px 2px; }
+.item-extra-body { display: flex; flex-direction: column; gap: 9px; padding: 2px 0 2px; }
+
+/* 품목 카드 뱃지 · 메모 */
+.item-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 6px; }
+.item-badge {
+  display: inline-flex; align-items: center; font-size: 11.5px; font-weight: 800;
+  padding: 3px 8px; border-radius: 999px; line-height: 1.3;
+}
+.item-badge.auto { background: var(--accent-soft); color: var(--accent-dark); }
+.item-badge.warn, .item-badge.openbox { background: var(--amber-soft); color: var(--amber-dark); border: 1px solid var(--amber-line); }
+.item-badge.danger { background: var(--danger-soft); color: var(--danger); }
+.item-replace-btn { font-size: 12.5px; min-height: 0; padding: 2px 4px; }
+.item-note {
+  font-size: 12px; color: var(--muted); line-height: 1.45;
+  background: var(--surface); border: 1px dashed var(--line-strong);
+  border-radius: 10px; padding: 5px 9px;
+}
+.open-row.attention {
+  background: var(--amber-soft); border: 1px solid var(--amber-line);
+  border-radius: 12px; padding: 8px 10px;
+}
+
+/* 직접 추가 검색 · 약품 바꾸기 안내 */
+#shelfDrugSearch { min-height: 46px; font-size: 15px; }
+.replace-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  margin-top: 8px; padding: 5px 10px; border-radius: 12px;
+  background: var(--accent-soft-2); border: 1px solid var(--accent-line);
+  font-size: 13px; font-weight: 700; color: var(--accent-deep);
+}
+.replace-bar .link-btn { min-height: 0; padding: 4px 2px; flex: none; }
+.count-badge-inline {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 24px; height: 24px; padding: 0 7px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--accent-dark);
+  font-size: 12.5px; font-weight: 800;
+}
+
+/* 공용 연결 카드 */
+.sync-status { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 800; color: var(--ink); }
+.sync-dot { width: 12px; height: 12px; border-radius: 50%; background: #9AA9A8; flex: none; }
+.sync-dot.ok { background: var(--pill-green); }
+.sync-dot.warn { background: #E08A1E; }
+.sync-dot.err { background: var(--danger); }
+.sync-dot.off { background: #9AA9A8; }
+.sync-pending { font-size: 12.5px; font-weight: 700; color: var(--amber-dark); margin-top: 7px; line-height: 1.45; }
+.sync-code-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.sync-code-row .input { flex: 1; min-width: 0; min-height: 48px; }
+.sync-code-row .btn { flex: none; }
+.sync-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+@supports selector(:has(*)) {
+  .sync-actions:not(:has(> :not([hidden]))) { display: none; }
+}
+.field-error { font-size: 12.5px; font-weight: 700; color: var(--danger); margin-top: 8px; line-height: 1.45; }
+.rec-note {
+  font-size: 12px; color: var(--muted); line-height: 1.45;
+  background: var(--surface-soft); border: 1px solid var(--line);
+  border-radius: 10px; padding: 5px 9px;
+}
+
 /* ---------- 좁은 화면 보정 ---------- */
 @media (max-width: 350px) {
   .view-tab { font-size: 13px; }
