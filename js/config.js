@@ -21,7 +21,8 @@ export const INVENTORY_CONFIG = {
 
   // 테이블·함수 이름 (schema.sql / Edge Function 배포 이름과 같아야 해요)
   table: 'inventory_records',
-  analyzeFunction: 'analyze-shelf',
+  // Supabase에 실제 배포된 Edge Function 이름 (2026-12-28 배포: hyper-handler · Verify JWT OFF)
+  analyzeFunction: 'hyper-handler',
   // 자동 인식 주소를 따로 지정할 때만 채웁니다. 비우면 <supabaseUrl>/functions/v1/<analyzeFunction>
   analyzeUrl: '',
 
