@@ -910,6 +910,11 @@ details.photo-fallback > .photo-fallback-body {
 .barcode-manual { display: flex; align-items: center; gap: 8px; flex: none; }
 .barcode-manual .input { flex: 1; min-width: 0; min-height: 48px; font-size: 15px; }
 .barcode-manual .btn { flex: none; }
+/* v2.8: 📸 선명한 사진으로 스캔 버튼(한 줄 전체) */
+.barcode-photo-btn {
+  width: 100%; flex: none; min-height: 48px; font-size: 14.5px; white-space: nowrap;
+}
+.barcode-photo-btn:disabled { opacity: .7; }
 .barcode-log {
   flex: 1; min-height: 0; max-height: 22vh; overflow-y: auto;
   -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
@@ -929,6 +934,8 @@ details.photo-fallback > .photo-fallback-body {
 .voice-sheet { gap: 9px; }
 .voice-mic-btn { width: 100%; flex: none; min-height: 58px; font-size: 17.5px; }
 .voice-mic-btn.is-listening { background: var(--danger); box-shadow: 0 6px 16px rgba(201, 59, 59, .28); }
+.voice-mic-btn.is-uploading { background: var(--accent-soft); color: var(--accent-deep); box-shadow: none; }
+.voice-mic-btn:disabled { opacity: .7; }
 .voice-status { flex: none; min-height: 1.2em; font-size: 12.5px; font-weight: 700; color: var(--muted); line-height: 1.4; }
 .voice-status.is-error { color: var(--amber-dark); }
 .voice-textarea {

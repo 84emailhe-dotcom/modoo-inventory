@@ -51,6 +51,76 @@ const STATUS_MESSAGES = {
   504: '사진을 읽는 데 시간이 오래 걸려요. 잠시 후 다시 시도해 주세요.',
 };
 
+// v2.8: 음성 받아쓰기용 상태 코드별 기본 문구 (사진용 STATUS_MESSAGES 와 분리 — "사진" 문구가 들어 있음)
+const AUDIO_STATUS_MESSAGES = {
+  400: '녹음을 이해하지 못했어요. 다시 말해 주세요.',
+  401: '약국 코드가 맞지 않아요. 기록 탭의 공용 연결에서 코드를 확인해 주세요.',
+  403: '약국 코드가 맞지 않아요. 기록 탭의 공용 연결에서 코드를 확인해 주세요.',
+  404: '음성 인식 기능이 아직 배포되지 않았어요 (Edge Function hyper-handler).',
+  413: '녹음이 너무 커요. 조금 짧게 나눠서 말해 주세요.',
+  429: '지금은 자동 인식 사용량 한도에 걸렸어요. 잠시 후 다시 시도해 주세요.',
+  502: '음성 인식 서버가 잠시 바빠요. 조금 뒤에 다시 시도해 주세요.',
+  504: '녹음을 받아쓰는 데 시간이 오래 걸려요. 조금 짧게 나눠 다시 말해 주세요.',
+};
+
+/**
+ * v2.8: 녹음(base64)을 Gemini 오디오 인식으로 받아씁니다.
+ *  · Edge Function `hyper-handler` 에 mode:'audio' 로 보내 { transcript, items } 를 받아 옵니다.
+ *  · drugHints(우리 약국 사입 약품명)로 문맥을 주면 오인식이 크게 줄어요.
+ * @param {{ audioBase64: string, mimeType: string, drugHints?: string[] }} opts
+ * @returns {Promise<{ ok: true, model: string, transcript: string,
+ *                     items: Array<{name:string, strength:string, pack_size:string, qty:number, confidence:number}> }>}
+ */
+export async function analyzeShelfAudio({ audioBase64, mimeType, drugHints } = {}) {
+  if (!isAnalyzeReady()) throw makeError(notReadyMessage(), 'not-ready');
+  const endpoint = analyzeEndpoint();
+  if (!endpoint) throw makeError(notReadyMessage(), 'not-ready');
+  if (!audioBase64) throw makeError('녹음이 비어 있어요. 말하기를 누르고 약 이름을 말해 주세요.', 'no-audio');
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 45000); // 서버 Gemini 타임아웃 28초 + 여유
+  let res;
+  try {
+    res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: PUBLISHABLE_KEY,
+        'x-inventory-code': getAccessCode(),
+      },
+      body: JSON.stringify({
+        mode: 'audio',
+        audioBase64,
+        mimeType: mimeType || 'audio/webm',
+        ...(Array.isArray(drugHints) && drugHints.length ? { drugHints } : {}),
+      }),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    clearTimeout(timer);
+    if (err && err.name === 'AbortError') {
+      throw makeError('녹음을 받아쓰는 데 시간이 오래 걸려요. 조금 짧게 나눠 다시 말해 주세요.', 'timeout');
+    }
+    throw makeError('인터넷 연결을 확인해 주세요. (음성 인식 서버에 닿지 않았어요)', 'offline');
+  }
+  clearTimeout(timer);
+
+  let data = null;
+  try { data = await res.json(); } catch (_) { data = null; }
+  if (!res.ok || !data || data.ok === false) {
+    const msg = (data && data.message)
+      || (res.status === 503 ? notReadyMessage() : AUDIO_STATUS_MESSAGES[res.status])
+      || `음성 인식을 하지 못했어요 (${res.status}). 잠시 후 다시 시도해 주세요.`;
+    throw makeError(msg, (data && data.error) || `http-${res.status}`);
+  }
+  return {
+    ok: true,
+    model: data.model || '',
+    transcript: String(data.transcript || ''),
+    items: Array.isArray(data.items) ? data.items : [],
+  };
+}
+
 /**
  * 약장 사진 한 장을 자동 인식합니다.
  * @param {{ image: string, area?: string }} opts  image = data:image/jpeg;base64,... 또는 순수 base64

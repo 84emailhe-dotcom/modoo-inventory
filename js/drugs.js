@@ -107,6 +107,26 @@ export function loadDrugs() {
   return loadingPromise;
 }
 
+/**
+ * v2.8: 우리 약국 사입 약품명 후보(중복 제거 · 앞에서 limit 개) — Gemini 음성 인식 drugHints 용
+ *  · data/pharmacy_drugs.json 은 보험코드 순이라 앞 300개가 사용 빈도 상위는 아닙니다.
+ *  · 서버 상한(MAX_DRUG_HINTS = 300)과 맞춘 값입니다.
+ */
+export function getPharmacyDrugNames(limit = 300) {
+  if (!pharmacyDrugs) return [];
+  const seen = new Set();
+  const out = [];
+  for (const d of pharmacyDrugs) {
+    const name = String(d.name || '').trim();
+    const key = name.replace(/\s+/g, '').toLowerCase();
+    if (name.length < 2 || seen.has(key)) continue;
+    seen.add(key);
+    out.push(name.slice(0, 80));
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
 export function isLoaded() { return !!drugs; }
 export function drugCount() { return drugs ? drugs.length : 0; }
 export function stockedCount() { return pharmacyDrugs ? pharmacyDrugs.length : 0; }

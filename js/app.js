@@ -5,10 +5,10 @@
 // ============================================================
 import { analyzePills } from './counter.js';
 import { getPhotoTime } from './exif.js';
-import { loadDrugs, searchDrugs, searchDrugsByName, matchDrugFromAI, matchDrugForVoice, findDrugByBarcode, barcodeStats, drugCount, stockedCount, normName as normDrugName } from './drugs.js';
+import { loadDrugs, searchDrugs, searchDrugsByName, matchDrugFromAI, matchDrugForVoice, findDrugByBarcode, barcodeStats, drugCount, stockedCount, getPharmacyDrugNames, normName as normDrugName } from './drugs.js';
 import { parseBarcode } from './barcode.js';
 import { parseVoiceText } from './voice_parse.js';
-import { analyzeShelfPhoto, isAnalyzeReady } from './analyze.js';
+import { analyzeShelfPhoto, analyzeShelfAudio, isAnalyzeReady } from './analyze.js';
 import {
   putRecord, getAllRecords, deleteRecord,
   getStaff, setStaff, getRecentAreas, pushRecentArea,
@@ -1163,6 +1163,8 @@ const bState = {
   zoomSupported: false,
   zoomMin: 1,
   zoomMax: 1,
+  // v2.8 선명한 사진 스캔
+  photoBusy: false,
 };
 
 function shortDrugName(name) {
@@ -1502,7 +1504,116 @@ function onBarcodeManualSubmit() {
 }
 
 // ============================================================
-// v2.7 · 🎤 말로 부르기 (SpeechRecognition + 로컬 한국어 파서)
+// v2.8 · 📸 선명한 사진으로 스캔 (카메라 앱 고화질 정지 사진 → BarcodeDetector)
+//  · 라이브 카메라 피드가 작은 2D DataMatrix 를 못 읽는 실기 피드백("해상도가 모자라") 대응
+//  · ① 원본 전체 → ② 중앙 60% 크롭 → ③ 안내 후 수동 입력 유지
+// ============================================================
+async function loadPhotoBitmap(file) {
+  if (typeof window.createImageBitmap === 'function') {
+    try { return await window.createImageBitmap(file); } catch (_) {}
+  }
+  return await new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => { try { URL.revokeObjectURL(url); } catch (_) {} resolve(img); };
+    img.onerror = () => { try { URL.revokeObjectURL(url); } catch (_) {} reject(new Error('image load failed')); };
+    img.src = url;
+  });
+}
+
+function cropCenterCanvas(img, ratio = 0.6) {
+  const w = img.width || img.videoWidth || 0;
+  const h = img.height || img.videoHeight || 0;
+  if (!w || !h) return null;
+  const cw = Math.max(1, Math.round(w * ratio));
+  const ch = Math.max(1, Math.round(h * ratio));
+  const sx = Math.round((w - cw) / 2);
+  const sy = Math.round((h - ch) / 2);
+  const canvas = document.createElement('canvas');
+  canvas.width = cw;
+  canvas.height = ch;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  try { ctx.drawImage(img, sx, sy, cw, ch, 0, 0, cw, ch); } catch (_) { return null; }
+  return canvas;
+}
+
+async function safeDetectBarcode(detector, source) {
+  try {
+    const r = await detector.detect(source);
+    return Array.isArray(r) ? r : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+async function ensurePhotoDetector() {
+  if (bState.detector) return bState.detector;
+  if (typeof window.BarcodeDetector === 'undefined') return null;
+  const formats = await detectBarcodeSupport();
+  try {
+    return formats.length ? new window.BarcodeDetector({ formats }) : new window.BarcodeDetector();
+  } catch (_) {
+    try { return new window.BarcodeDetector(); } catch (_) { return null; }
+  }
+}
+
+async function scanBarcodeFromPhoto(file) {
+  if (!file || bState.photoBusy) return null;
+  const btn = $('#barcodePhotoBtn');
+  bState.photoBusy = true;
+  if (btn) { btn.disabled = true; btn.textContent = '🔎 사진에서 바코드 찾는 중…'; }
+  setBarcodeStatus('사진에서 바코드를 찾고 있어요…');
+  try {
+    const detector = await ensurePhotoDetector();
+    if (!detector) {
+      setBarcodeStatus('이 브라우저는 바코드 자동 인식을 지원하지 않아요. 아래 칸에 바코드 숫자를 직접 입력해 주세요.');
+      return null;
+    }
+    const bitmap = await loadPhotoBitmap(file);
+    if (!bitmap) {
+      setBarcodeStatus('사진을 열지 못했어요. 다시 찍거나 아래 칸에 바코드 숫자를 직접 입력해 주세요.');
+      return null;
+    }
+    // ① 원본 전체
+    let codes = await safeDetectBarcode(detector, bitmap);
+    if (!codes.length) {
+      // ② 중앙 60% 크롭 — 병의 작은 2D DataMatrix 대응
+      const cropped = cropCenterCanvas(bitmap, 0.6);
+      if (cropped) codes = await safeDetectBarcode(detector, cropped);
+    }
+    const first = (codes || []).find((c) => c && c.rawValue);
+    if (first) {
+      return handleBarcodeValue(first.rawValue, { source: 'photo', noDebounce: true });
+    }
+    // ③ 그래도 못 찾으면 1회 안내 + 수동 입력 유지
+    setBarcodeStatus('사진에서 바코드를 찾지 못했어요. 바코드가 크게 보이도록 바짝 찍거나, 아래 칸에 숫자를 직접 입력해 주세요.');
+    showToast('사진에서 바코드를 찾지 못했어요', 2200);
+    return null;
+  } catch (_) {
+    setBarcodeStatus('사진에서 바코드를 읽지 못했어요. 다시 찍거나 아래 칸에 숫자를 직접 입력해 주세요.');
+    return null;
+  } finally {
+    bState.photoBusy = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '📸 선명한 사진으로 스캔';
+    }
+  }
+}
+
+function onBarcodePhotoPicked(ev) {
+  const input = ev && ev.target;
+  const file = input && input.files && input.files[0];
+  if (input) input.value = ''; // 같은 사진을 다시 고를 수 있게
+  if (!file) return Promise.resolve(null);
+  return scanBarcodeFromPhoto(file);
+}
+
+// ============================================================
+// v2.8 · 🎤 말로 부르기 (Gemini 음성 인식 — MediaRecorder → hyper-handler mode:"audio")
+//   · 지원: isAnalyzeReady() + getUserMedia + MediaRecorder → 짧게 녹음 후 Gemini 받아쓰기
+//   · 미지원(로컬 전용·구형 브라우저): 기존 v2.7 SpeechRecognition 폴백 그대로
 // ============================================================
 const vState = {
   recognition: null,
@@ -1511,10 +1622,40 @@ const vState = {
   stopRequested: false,
   parsed: [],
   preview: [],
+  // v2.8 Gemini 녹음
+  recorder: null,
+  stream: null,
+  chunks: [],
+  recStartedAt: 0,
+  recTimer: null,
+  recMime: '',
+  uploading: false,
+  geminiItems: null,   // Gemini 가 돌려준 항목(편집 전까지 미리보기 우선)
+  drugHints: null,     // 우리 약국 사입 약품명 후보 캐시
+  sheetClosed: false,
 };
+
+const REC_MIMES = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
+const REC_MAX_SECONDS = 60;
 
 function voiceRecognitionCtor() {
   return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+}
+
+function geminiVoiceSupported() {
+  return isAnalyzeReady()
+    && !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)
+    && typeof window.MediaRecorder !== 'undefined';
+}
+
+function pickRecMime() {
+  if (typeof window.MediaRecorder === 'undefined' || typeof window.MediaRecorder.isTypeSupported !== 'function') return '';
+  return REC_MIMES.find((m) => window.MediaRecorder.isTypeSupported(m)) || '';
+}
+
+function formatRecTime(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 }
 
 function setVoiceStatus(text, isError) {
@@ -1527,9 +1668,30 @@ function setVoiceStatus(text, isError) {
 function setVoiceMicUi() {
   const btn = $('#voiceMicBtn');
   if (!btn) return;
-  btn.classList.toggle('is-listening', vState.listening);
-  btn.textContent = vState.listening ? '■ 말하기 멈추기' : '🎤 말하기 시작';
-  btn.setAttribute('aria-pressed', vState.listening ? 'true' : 'false');
+  const uploading = !!vState.uploading;
+  const listening = !!vState.listening && !uploading;
+  btn.classList.toggle('is-listening', listening);
+  btn.classList.toggle('is-uploading', uploading);
+  btn.disabled = uploading;
+  if (uploading) btn.textContent = '✨ 받아쓰는 중…';
+  else if (listening) btn.textContent = '■ 말하기 멈추기';
+  else btn.textContent = '🎤 말하기 시작';
+  btn.setAttribute('aria-pressed', listening ? 'true' : 'false');
+}
+
+/** Gemini 항목 → 기존 voice 미리보기/추가 파이프라인이 쓰는 item 모양 */
+function toVoiceItem(it) {
+  const src = it || {};
+  const name = String(src.name || '').trim();
+  return {
+    raw: name,
+    name,
+    strength: String(src.strength || '').trim().toLowerCase(), // 예: '10/5mg'
+    spec: String(src.pack_size || src.spec || '').trim(),      // 예: '30정'
+    qty: Math.max(1, Math.min(999, parseInt(src.qty, 10) || 1)),
+    unit: '통',
+    confidence: typeof src.confidence === 'number' ? src.confidence : null,
+  };
 }
 
 function updateVoicePreview() {
@@ -1537,7 +1699,8 @@ function updateVoicePreview() {
   const box = $('#voicePreview');
   const addBtn = $('#voiceAddBtn');
   const text = (area && area.value) || '';
-  const res = parseVoiceText(text);
+  // v2.8: Gemini 가 돌려준 항목이 있으면 그걸 우선 사용(사용자가 글을 고치면 geminiItems 를 비우고 로컬 파서로)
+  const res = vState.geminiItems ? { items: vState.geminiItems } : parseVoiceText(text);
   vState.parsed = res.items;
   vState.preview = res.items.map((item) => ({ item, drug: matchDrugForVoice(item) }));
   if (box) {
@@ -1554,6 +1717,7 @@ function updateVoicePreview() {
         if (specText) bits.push(`규격 ${specText}`);
         if (item.strength) bits.push(`함량 ${item.strength}`);
         bits.push(drug.stocked ? '우리 사입' : '전국 마스터');
+        if (typeof item.confidence === 'number' && item.confidence < 0.6) bits.push('확인 필요(신뢰도 낮음)');
         li.append(el('div', 'voice-pv-sub', bits.join(' · ')));
       } else {
         li.append(el('div', 'voice-pv-sub',
@@ -1569,6 +1733,220 @@ function updateVoicePreview() {
   }
 }
 
+function onVoiceTextInput() {
+  // 받아쓴 글을 사용자가 직접 고치면 Gemini 항목은 버리고 로컬 파서(v2.7.1)로 다시 미리보기
+  if (vState.geminiItems) vState.geminiItems = null;
+  updateVoicePreview();
+}
+
+// ---------- v2.8 Gemini 녹음 ----------
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => {
+      const s = String(fr.result || '');
+      const i = s.indexOf(',');
+      resolve(i >= 0 ? s.slice(i + 1) : s); // data URL 접두사 제거(순수 base64)
+    };
+    fr.onerror = () => reject(new Error('read failed'));
+    fr.readAsDataURL(blob);
+  });
+}
+
+async function getVoiceDrugHints() {
+  if (Array.isArray(vState.drugHints) && vState.drugHints.length) return vState.drugHints;
+  await ensureDrugsLoaded();
+  const names = getPharmacyDrugNames(300);
+  if (names.length) vState.drugHints = names;
+  return names;
+}
+
+function cleanupGeminiStream() {
+  const stream = vState.stream;
+  vState.stream = null;
+  if (stream) {
+    try { stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+  }
+}
+
+function clearRecTimer() {
+  if (vState.recTimer) { clearInterval(vState.recTimer); vState.recTimer = null; }
+}
+
+async function startGeminiRecording() {
+  if (vState.uploading) return;
+  let stream = null;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch (_) {
+    setVoiceStatus('마이크 권한이 필요해요. 주소창의 마이크 권한을 허용하거나 아래 칸에 직접 입력해 주세요.', true);
+    return;
+  }
+  const sheet = $('#voiceSheet');
+  if (vState.sheetClosed || !sheet || sheet.hidden) {
+    try { stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+    return;
+  }
+  const mime = pickRecMime();
+  let rec;
+  try {
+    rec = mime ? new window.MediaRecorder(stream, { mimeType: mime }) : new window.MediaRecorder(stream);
+  } catch (_) {
+    try { stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+    setVoiceStatus('녹음을 시작하지 못했어요. 아래 칸에 직접 입력해 주세요.', true);
+    return;
+  }
+  vState.chunks = [];
+  vState.recMime = mime;
+  vState.stopRequested = false;
+  vState.recStartedAt = Date.now();
+  rec.ondataavailable = (e) => { if (e.data && e.data.size) vState.chunks.push(e.data); };
+  rec.onstop = () => { finishGeminiRecording(); };
+  rec.onerror = () => {
+    clearRecTimer();
+    vState.listening = false;
+    cleanupGeminiStream();
+    vState.recorder = null;
+    setVoiceMicUi();
+    setVoiceStatus('녹음에 문제가 생겼어요. 다시 시도하거나 아래 칸에 직접 입력해 주세요.', true);
+  };
+  vState.recorder = rec;
+  vState.stream = stream;
+  try {
+    rec.start(250); // 250ms 청크
+  } catch (_) {
+    cleanupGeminiStream();
+    vState.recorder = null;
+    setVoiceStatus('녹음을 시작하지 못했어요. 아래 칸에 직접 입력해 주세요.', true);
+    return;
+  }
+  vState.listening = true;
+  setVoiceMicUi();
+  setVoiceStatus('듣고 있어요… 약 이름·함량·규격·통 수를 말해 주세요.');
+  clearRecTimer();
+  vState.recTimer = setInterval(() => {
+    if (!vState.listening || !vState.recorder) return;
+    const sec = Math.floor((Date.now() - vState.recStartedAt) / 1000);
+    if (sec >= REC_MAX_SECONDS) { // 60초에 자동 정지
+      stopGeminiRecording();
+      return;
+    }
+    setVoiceStatus(`● 녹음 중 ${formatRecTime(sec)} — 멈추려면 ‘말하기 멈추기’를 누르세요 (최대 60초)`);
+  }, 1000);
+}
+
+function stopGeminiRecording() {
+  clearRecTimer();
+  if (!vState.recorder) { vState.listening = false; setVoiceMicUi(); return; }
+  vState.listening = false;
+  setVoiceMicUi();
+  const rec = vState.recorder;
+  try {
+    if (rec.state !== 'inactive') rec.stop();
+  } catch (_) {
+    cleanupGeminiStream();
+    vState.recorder = null;
+  }
+  // rec.stop() → onstop → finishGeminiRecording()
+}
+
+async function toggleGeminiRecording() {
+  if (vState.uploading) return;
+  if (vState.listening) { stopGeminiRecording(); return; }
+  await startGeminiRecording();
+}
+
+function applyGeminiVoiceResult(res) {
+  const transcript = String((res && res.transcript) || '').trim();
+  const rawItems = (res && Array.isArray(res.items)) ? res.items : [];
+  const items = rawItems.map(toVoiceItem).filter((it) => it.name);
+  const area = $('#voiceText');
+  if (area) {
+    // 기존에 직접 쳐 둔 글은 남기고 받아쓴 원문을 이어 붙임
+    const existing = (area.value || '').trim();
+    area.value = [existing, transcript].filter(Boolean).join(' ').trim();
+  }
+  if (items.length) {
+    vState.geminiItems = items;
+    updateVoicePreview();
+    setVoiceStatus('받아쓰기 완료! 내용을 확인하고 고칠 부분이 있으면 아래 칸에서 고친 뒤 ‘목록에 추가’를 눌러 주세요.');
+    return;
+  }
+  // 항목이 없으면 받아쓴 원문을 로컬 파서로 (Gemini 가 JSON 이 아닌 글만 준 경우)
+  vState.geminiItems = null;
+  updateVoicePreview();
+  if (transcript) {
+    setVoiceStatus('받아쓰기 완료! 내용을 확인하고 고칠 부분이 있으면 아래 칸에서 고친 뒤 ‘목록에 추가’를 눌러 주세요.');
+  } else {
+    setVoiceStatus('녹음에서 말씀을 받아쓰지 못했어요. 다시 말해 주세요.', true);
+  }
+}
+
+async function finishGeminiRecording() {
+  const rec = vState.recorder;
+  const stream = vState.stream;
+  const chunks = vState.chunks;
+  const mime = (rec && rec.mimeType) || vState.recMime || 'audio/webm';
+  const startedAt = vState.recStartedAt || Date.now();
+  vState.recorder = null;
+  vState.stream = null;
+  vState.chunks = [];
+  clearRecTimer();
+  if (stream) { try { stream.getTracks().forEach((t) => t.stop()); } catch (_) {} }
+  vState.listening = false;
+  setVoiceMicUi();
+  const sheet = $('#voiceSheet');
+  if (vState.sheetClosed || !sheet || sheet.hidden) return; // 시트를 닫으면 결과 무시
+
+  const totalBytes = chunks.reduce((n, c) => n + ((c && c.size) || 0), 0);
+  const recMs = Date.now() - startedAt;
+  if (!totalBytes || recMs < 300) {
+    setVoiceStatus('녹음이 너무 짧아요. 다시 말해 주세요.', true);
+    return;
+  }
+  const blob = new Blob(chunks, { type: mime });
+  vState.uploading = true;
+  setVoiceMicUi();
+  setVoiceStatus('Gemini가 약품명으로 정리하는 중… (보통 5~15초)');
+  try {
+    const audioBase64 = await blobToBase64(blob);
+    const drugHints = await getVoiceDrugHints();
+    const res = await analyzeShelfAudio({
+      audioBase64,
+      mimeType: blob.type || mime || 'audio/webm',
+      drugHints,
+    });
+    if (vState.sheetClosed || sheet.hidden) return;
+    applyGeminiVoiceResult(res);
+  } catch (err) {
+    if (vState.sheetClosed || sheet.hidden) return;
+    setVoiceStatus((err && err.message) || '음성 인식을 하지 못했어요. 잠시 후 다시 시도해 주세요.', true);
+  } finally {
+    vState.uploading = false;
+    if (!vState.sheetClosed && !sheet.hidden) setVoiceMicUi();
+  }
+}
+
+// 시트 닫기·다시 열기 — 진행 중인 녹음/타이머 정리
+function abortGeminiRecording() {
+  clearRecTimer();
+  const rec = vState.recorder;
+  vState.recorder = null;
+  vState.chunks = [];
+  vState.recStartedAt = 0;
+  vState.listening = false;
+  if (rec) {
+    rec.ondataavailable = null;
+    rec.onstop = null;
+    rec.onerror = null;
+    try { if (rec.state !== 'inactive') rec.stop(); } catch (_) {}
+  }
+  cleanupGeminiStream();
+}
+
+// ---------- v2.7 SpeechRecognition 폴백 (Gemini 미지원 환경) ----------
 function stopVoiceListening() {
   vState.stopRequested = true;
   if (vState.recognition) {
@@ -1579,7 +1957,7 @@ function stopVoiceListening() {
   setVoiceStatus('말하기를 멈췄어요. 내용을 확인하고 ‘목록에 추가’를 눌러 주세요.');
 }
 
-function startVoiceListening() {
+function startLocalSpeechListening() {
   const Ctor = voiceRecognitionCtor();
   if (!Ctor) {
     setVoiceStatus('이 브라우저는 음성 인식을 지원하지 않아요. 아래 칸에 직접 입력하거나 붙여넣어 주세요.', true);
@@ -1613,6 +1991,7 @@ function startVoiceListening() {
       const a = $('#voiceText');
       const base = vState.speechBase ? vState.speechBase + ' ' : '';
       if (a) a.value = (base + finalText + interim).trim();
+      vState.geminiItems = null;
       updateVoicePreview();
     };
     rec.onerror = (ev) => {
@@ -1653,10 +2032,23 @@ function startVoiceListening() {
   }
 }
 
+/** #voiceMicBtn 클릭 — Gemini 녹음 모드(지원 시) 또는 기존 SpeechRecognition 폴백 */
+function startVoiceListening() {
+  if (geminiVoiceSupported()) {
+    toggleGeminiRecording();
+    return;
+  }
+  startLocalSpeechListening();
+}
+
 function openVoiceSheet() {
   const sheet = $('#voiceSheet');
   if (!sheet) return;
   sheet.hidden = false;
+  vState.sheetClosed = false;
+  abortGeminiRecording();
+  vState.uploading = false;
+  vState.geminiItems = null;
   vState.stopRequested = true;
   if (vState.recognition) { try { vState.recognition.stop(); } catch (_) {} }
   vState.listening = false;
@@ -1664,21 +2056,33 @@ function openVoiceSheet() {
   const area = $('#voiceText');
   if (area) area.value = '';
   updateVoicePreview();
-  if (!voiceRecognitionCtor()) {
+  const gemini = geminiVoiceSupported();
+  if (gemini) {
+    setVoiceStatus('‘말하기 시작’을 누르고 약 이름·함량·규격·통 수를 말해 주세요. 잠시 뒤 받아써요.');
+  } else if (!voiceRecognitionCtor()) {
     setVoiceStatus('이 브라우저는 음성 인식을 지원하지 않아요. 아래 칸에 직접 입력하거나 붙여넣어 주세요.', true);
   } else {
     setVoiceStatus('‘말하기 시작’을 누르고 말하거나, 아래 칸에 직접 입력해 주세요.');
   }
   if (area) { try { area.focus({ preventScroll: true }); } catch (_) { area.focus(); } }
-  ensureDrugsLoaded().then(() => { if (!sheet.hidden) updateVoicePreview(); });
+  ensureDrugsLoaded().then(() => {
+    if (!vState.drugHints) {
+      const names = getPharmacyDrugNames(300);
+      if (names.length) vState.drugHints = names;
+    }
+    if (!sheet.hidden) updateVoicePreview();
+  });
 }
 
 function closeVoiceSheet() {
   const sheet = $('#voiceSheet');
   if (sheet) sheet.hidden = true;
+  vState.sheetClosed = true;
   vState.stopRequested = true;
   if (vState.recognition) { try { vState.recognition.stop(); } catch (_) {} }
-  vState.listening = false;
+  abortGeminiRecording();
+  vState.uploading = false;
+  vState.geminiItems = null;
   setVoiceMicUi();
 }
 
@@ -2720,12 +3124,22 @@ function bindEvents() {
   $('#barcodeManualInput').addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter') { ev.preventDefault(); onBarcodeManualSubmit(); }
   });
+  // v2.8: 📸 선명한 사진으로 스캔 — Android 카메라 앱(고화질·매크로 자동초점)으로 1장 촬영
+  const barcodePhotoBtn = $('#barcodePhotoBtn');
+  const barcodePhotoInput = $('#barcodePhotoInput');
+  if (barcodePhotoBtn && barcodePhotoInput) {
+    barcodePhotoBtn.addEventListener('click', () => {
+      if (bState.photoBusy) return;
+      barcodePhotoInput.click();
+    });
+    barcodePhotoInput.addEventListener('change', onBarcodePhotoPicked);
+  }
   if (voiceSheet) {
     voiceSheet.addEventListener('click', (ev) => { if (ev.target === voiceSheet) closeVoiceSheet(); });
   }
   $('#voiceSheetClose').addEventListener('click', closeVoiceSheet);
   $('#voiceMicBtn').addEventListener('click', startVoiceListening);
-  $('#voiceText').addEventListener('input', updateVoicePreview);
+  $('#voiceText').addEventListener('input', onVoiceTextInput);
   $('#voiceAddBtn').addEventListener('click', addVoiceItems);
 
   // ---- 재고장 기록 ----
@@ -2866,6 +3280,12 @@ async function init() {
     updateVoicePreview,
     addVoiceItems,
     shortDrugName,
+    // v2.8 Gemini 음성 · 선명한 사진 스캔
+    geminiVoiceSupported,
+    toVoiceItem,
+    scanBarcodeFromPhoto,
+    onBarcodePhotoPicked,
+    cropCenterCanvas,
   };
 }
 
