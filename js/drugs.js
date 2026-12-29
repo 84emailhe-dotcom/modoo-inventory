@@ -141,6 +141,31 @@ export function searchDrugs(query, limit = 12) {
   return scored.slice(0, limit).map((x) => x.d);
 }
 
+/**
+ * v2.6: '약품 바꾸기' 바텀시트 검색 — 검색어가 들어간 약품을 약품명 가나다순으로 보여 줍니다.
+ * @param {string} query
+ * @param {number} limit
+ */
+export function searchDrugsByName(query, limit = 60) {
+  if (!drugs) return [];
+  const q = normalize(query);
+  if (!q) return [];
+  const tokens = q.split(/\s+/).filter(Boolean);
+  const out = [];
+  for (let i = 0; i < drugs.length; i++) {
+    const d = drugs[i];
+    let ok = true;
+    for (let t = 0; t < tokens.length; t++) {
+      if (!d.searchText.includes(tokens[t])) { ok = false; break; }
+    }
+    if (ok) out.push(d);
+  }
+  out.sort((a, b) => a.name.localeCompare(b.name, 'ko')
+    || (b.stocked ? 1 : 0) - (a.stocked ? 1 : 0)
+    || String(a.code).localeCompare(String(b.code)));
+  return out.slice(0, limit);
+}
+
 function scoreCandidate(d, qFull, qBase, wantStrength) {
   const head = d.headNorm;
   const full = d.fullNorm;
