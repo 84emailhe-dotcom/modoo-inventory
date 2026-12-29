@@ -264,6 +264,15 @@
     <div class="barcode-cam-wrap" id="barcodeCamWrap">
       <video id="barcodeVideo" class="barcode-video" playsinline muted></video>
       <div class="barcode-frame" aria-hidden="true"></div>
+      <div class="barcode-cam-tools">
+        <div class="barcode-zoom-group" id="barcodeZoomGroup" role="group" aria-label="카메라 확대" hidden>
+          <button type="button" class="barcode-zoom-chip" data-zoom="1" aria-pressed="false">1x</button>
+          <button type="button" class="barcode-zoom-chip" data-zoom="1.5" aria-pressed="false">1.5x</button>
+          <button type="button" class="barcode-zoom-chip" data-zoom="2" aria-pressed="false">2x</button>
+        </div>
+      </div>
+      <span class="barcode-res-badge" id="barcodeResBadge" aria-hidden="true" hidden></span>
+      <span class="barcode-refocus-hint" id="barcodeRefocusHint">화면을 탭하면 초점을 다시 맞춰요</span>
     </div>
     <div class="barcode-manual">
       <input id="barcodeManualInput" class="input" inputmode="numeric" autocomplete="off" placeholder="바코드 숫자 직접 입력 (13자리)" aria-label="바코드 숫자 직접 입력" enterkeyhint="done">

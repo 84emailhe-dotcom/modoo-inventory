@@ -1133,6 +1133,20 @@ function pickReplaceDrug(d) {
 // ============================================================
 const BARCODE_WANTED_FORMATS = ['ean_13', 'ean_8', 'code_128', 'data_matrix', 'qr_code'];
 const BARCODE_DEBOUNCE_MS = 1500;
+// v2.7.1: 카메라 고해상도(1920×1080) + 연속 자동초점 → 실패 시 1280×720 → 최후 facingMode:'environment'
+const BARCODE_CAM_TIERS = [
+  {
+    video: {
+      facingMode: { ideal: 'environment' },
+      width: { ideal: 1920, min: 1280 },
+      height: { ideal: 1080, min: 720 },
+      focusMode: { ideal: 'continuous' },
+    },
+    audio: false,
+  },
+  { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
+  { video: { facingMode: 'environment' }, audio: false },
+];
 const bState = {
   open: false,
   stream: null,
@@ -1142,6 +1156,13 @@ const bState = {
   lastCode: '',
   lastAt: 0,
   log: [],
+  // v2.7.1 카메라 트랙(자동초점·줌·해상도 배지)
+  track: null,
+  caps: null,
+  zoom: null,
+  zoomSupported: false,
+  zoomMin: 1,
+  zoomMax: 1,
 };
 
 function shortDrugName(name) {
@@ -1248,6 +1269,135 @@ function stopBarcodeCamera() {
     video.srcObject = null;
   }
   bState.detector = null;
+  bState.track = null;
+  bState.caps = null;
+  bState.zoom = null;
+  bState.zoomSupported = false;
+  const badge = $('#barcodeResBadge');
+  if (badge) { badge.textContent = ''; badge.hidden = true; }
+  renderBarcodeZoomChips();
+  const hint = $('#barcodeRefocusHint');
+  if (hint) hint.textContent = '화면을 탭하면 초점을 다시 맞춰요';
+}
+
+// v2.7.1: 카메라 트랙의 실제 해상도(videoWidth×videoHeight)를 시트 구석에 작게 표시
+function updateBarcodeResBadge() {
+  const video = $('#barcodeVideo');
+  const badge = $('#barcodeResBadge');
+  if (!badge) return;
+  const w = (video && video.videoWidth) || 0;
+  const h = (video && video.videoHeight) || 0;
+  if (w && h) {
+    badge.textContent = `${w}×${h}`;
+    badge.hidden = false;
+  } else {
+    badge.textContent = '';
+    badge.hidden = true;
+  }
+}
+
+// v2.7.1: 줌 버튼(1x · 1.5x · 2x) 표시 — 기기가 줌을 지원할 때만 노출
+function renderBarcodeZoomChips() {
+  const group = $('#barcodeZoomGroup');
+  if (!group) return;
+  const supported = !!bState.zoomSupported && !!bState.track;
+  group.hidden = !supported;
+  if (!supported) return;
+  group.querySelectorAll('.barcode-zoom-chip').forEach((btn) => {
+    const z = Number(btn.dataset.zoom);
+    const ok = z >= bState.zoomMin - 1e-6 && z <= bState.zoomMax + 1e-6;
+    btn.hidden = !ok;
+    const active = ok && Math.abs((bState.zoom || 1) - z) < 0.05;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
+}
+
+async function applyBarcodeZoom(z) {
+  const track = bState.track;
+  if (!track || !bState.zoomSupported) return false;
+  const val = Math.min(bState.zoomMax, Math.max(bState.zoomMin, Number(z) || 1));
+  try {
+    await track.applyConstraints({ advanced: [{ zoom: val }] });
+    bState.zoom = val;
+    renderBarcodeZoomChips();
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+// v2.7.1: 트랙 열림 직후 연속 자동초점 + 기본 1.5x 줌 적용
+async function tuneBarcodeTrack(stream) {
+  bState.track = null;
+  bState.caps = null;
+  bState.zoom = null;
+  bState.zoomSupported = false;
+  let track = null;
+  try { track = (stream && stream.getVideoTracks) ? stream.getVideoTracks()[0] : null; } catch (_) {}
+  if (!track) { renderBarcodeZoomChips(); return; }
+  bState.track = track;
+  let caps = {};
+  try { caps = (typeof track.getCapabilities === 'function' && track.getCapabilities()) || {}; } catch (_) {}
+  bState.caps = caps || {};
+  // ① 연속 자동초점
+  const focusModes = Array.isArray(bState.caps.focusMode) ? bState.caps.focusMode : [];
+  if (focusModes.includes('continuous')) {
+    try { await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (_) {}
+  }
+  // ② 줌 — 지원 시 기본 1.5x(최대가 1.5 미만이면 1x)
+  const zoom = bState.caps.zoom;
+  if (zoom && Number.isFinite(zoom.max) && Number.isFinite(zoom.min) && zoom.max > zoom.min) {
+    bState.zoomSupported = true;
+    bState.zoomMin = Number(zoom.min);
+    bState.zoomMax = Number(zoom.max);
+    const preferred = (bState.zoomMax >= 1.5 && bState.zoomMin <= 1.5) ? 1.5 : 1;
+    bState.zoom = Math.min(bState.zoomMax, Math.max(bState.zoomMin, preferred));
+    await applyBarcodeZoom(bState.zoom);
+  }
+  renderBarcodeZoomChips();
+}
+
+// v2.7.1: 비디오 화면 탭 → 수동 재초점(single-shot 후 continuous 복귀)
+async function refocusBarcodeCamera() {
+  const track = bState.track;
+  if (!track) return false;
+  const modes = (bState.caps && Array.isArray(bState.caps.focusMode)) ? bState.caps.focusMode : [];
+  const hint = $('#barcodeRefocusHint');
+  try {
+    if (modes.includes('single-shot')) {
+      await track.applyConstraints({ advanced: [{ focusMode: 'single-shot' }] });
+      if (hint) hint.textContent = '초점 다시 맞추는 중…';
+      setTimeout(async () => {
+        if (bState.track !== track) return;
+        if (modes.includes('continuous')) {
+          try { await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (_) {}
+        }
+        if (hint) hint.textContent = '화면을 탭하면 초점을 다시 맞춰요';
+      }, 900);
+      return true;
+    }
+    if (modes.includes('continuous')) {
+      await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+// v2.7.1: 고해상도 → 720p → 기본 순 폴백으로 카메라 스트림 열기
+async function openBarcodeStream() {
+  let lastErr = null;
+  for (const constraints of BARCODE_CAM_TIERS) {
+    try {
+      return await navigator.mediaDevices.getUserMedia(constraints);
+    } catch (err) {
+      lastErr = err;
+      const name = (err && err.name) || '';
+      if (name === 'NotAllowedError' || name === 'SecurityError' || name === 'NotFoundError' || name === 'NotReadableError') break;
+    }
+  }
+  throw lastErr || new Error('getUserMedia 실패');
 }
 
 function startBarcodeLoop() {
@@ -1299,10 +1449,7 @@ async function openBarcodeSheet() {
     return;
   }
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
-      audio: false,
-    });
+    const stream = await openBarcodeStream();
     if (!bState.open) { // 여는 사이 시트가 닫혔으면 바로 정리
       try { stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
       return;
@@ -1310,7 +1457,12 @@ async function openBarcodeSheet() {
     bState.stream = stream;
     const video = $('#barcodeVideo');
     video.srcObject = stream;
+    video.onloadedmetadata = updateBarcodeResBadge;
+    video.onresize = updateBarcodeResBadge;
     try { await video.play(); } catch (_) {}
+    updateBarcodeResBadge();
+    await tuneBarcodeTrack(stream); // v2.7.1 연속 자동초점 · 기본 1.5x 줌
+    updateBarcodeResBadge();
     try {
       bState.detector = new window.BarcodeDetector({ formats });
     } catch (_) {
@@ -2554,6 +2706,16 @@ function bindEvents() {
     barcodeSheet.addEventListener('click', (ev) => { if (ev.target === barcodeSheet) closeBarcodeSheet(); });
   }
   $('#barcodeSheetClose').addEventListener('click', closeBarcodeSheet);
+  // v2.7.1: 비디오 탭 = 수동 재초점 · 줌 버튼 1x/1.5x/2x
+  const barcodeVideoEl = $('#barcodeVideo');
+  if (barcodeVideoEl) barcodeVideoEl.addEventListener('click', refocusBarcodeCamera);
+  const barcodeZoomEl = $('#barcodeZoomGroup');
+  if (barcodeZoomEl) {
+    barcodeZoomEl.addEventListener('click', (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest('.barcode-zoom-chip') : null;
+      if (btn) applyBarcodeZoom(Number(btn.dataset.zoom));
+    });
+  }
   $('#barcodeManualBtn').addEventListener('click', onBarcodeManualSubmit);
   $('#barcodeManualInput').addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter') { ev.preventDefault(); onBarcodeManualSubmit(); }
@@ -2693,6 +2855,10 @@ async function init() {
     barcodeState: bState,
     voiceState: vState,
     handleBarcodeValue,
+    // v2.7.1 카메라
+    refocusBarcodeCamera,
+    applyBarcodeZoom,
+    updateBarcodeResBadge,
     openBarcodeSheet,
     closeBarcodeSheet,
     openVoiceSheet,

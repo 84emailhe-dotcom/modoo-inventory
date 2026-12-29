@@ -1,5 +1,5 @@
 // ============================================================
-// 모두의 재고장 v2.7 — '말로 부르기' 로컬 한국어 파서 (API 비용 0)
+// 모두의 재고장 v2.7.1 — '말로 부르기' 로컬 한국어 파서 (API 비용 0)
 // ------------------------------------------------------------
 // 예) "로바젯 십에오 삼십정 육통, 글리아타민정 구십정 사통"
 //   → [
@@ -10,7 +10,8 @@
 // · 한글 수사: 일/하나/한→1, 이/두→2, 삼/세→3, 사/네→4, 오/다섯→5, 육/여섯→6,
 //              칠→7, 팔→8, 구→9, 십→10, 백→100, 오백→500 …
 // · 강도 표현: 십에오→10/5, 십에십→10/10, 십에이십→10/20, 십에이점오→10/2.5
-// · 규격: 삼십정→30정, 구십정→90정, 오백정→500정, 백정→100정, 90캡슐 …
+// · 규격: 삼십정→30정, 구십정→90정, 오백정→500정, 백정→100정, 90캡슐, 90티→90정, 90씨→90캡슐 …
+// · 실전 보강(v2.7.1): '10에 5밀리 티'→함량 10/5mg · '0.5밀리'→0.5mg · '밀리'→mg · '마이크로'→mcg
 // ============================================================
 
 const SINO_DIGIT = { 영: 0, 공: 0, 일: 1, 이: 2, 삼: 3, 사: 4, 오: 5, 육: 6, 륙: 6, 칠: 7, 팔: 8, 구: 9 };
@@ -22,8 +23,15 @@ const NATIVE = {
 };
 
 const QTY_UNIT_SRC = '(?:박스|통|병|갑|개)';
-const SPEC_UNIT_SRC = '(?:캡슐|정|포|탭|T|t)';
-const STRENGTH_UNIT_SRC = '(?:밀리그램|밀리그람|mg|MG|Mg|mL|ml|%)';
+// v2.7.1: 한국어 발음 단위(티→정, 씨→캡슐, 캡→캡슐) 포함
+const SPEC_UNIT_SRC = '(?:캡슐|캅셀|캡|정|포|탭|티|T|t|씨|C|c)';
+const STRENGTH_UNIT_SRC = '(?:밀리그램|밀리그람|밀리|마이크로그램|마이크로그람|마이크로|mcg|ug|µg|mg|MG|Mg|mL|ml|%)';
+// 단독으로 남은 발음 조각(티·씨·알 등)은 약품명 검색어에서 제거합니다.
+const NOISE_TOKENS = new Set([
+  '티', '씨', '알', '정', '캡슐', '캅셀', '캡', '포', '탭',
+  '밀리', '밀리그램', '밀리그람', '마이크로', '마이크로그램', '마이크로그람',
+  'mg', 'MG', 'Mg', 'mcg', 'ug', 'µg', 'T', 't', 'C', 'c',
+]);
 
 /** 한글 수사(십·백·천·만 + 한 글자 숫자, 또는 하나·둘·…·열) → 숫자 */
 export function sinoToNumber(input) {
@@ -89,10 +97,33 @@ export function splitVoiceSegments(text) {
   return s.split('\n').map((x) => x.trim()).filter(Boolean);
 }
 
-/** "삼십 정"처럼 띄어 쓴 수사 + 단위를 붙여 줌 ("삼십정") */
+/**
+ * v2.7.1: 받아쓰기 원문 정규화
+ *  · 숫자+에+숫자(공백 허용) → 한 토큰으로: "10에 5" · "10 에 5" · "십에 오" · "2.5에 850" → "10에5" · "십에오" · "2.5에850"
+ *    (뒤에서 parseNumberExpr 가 "10/5" · "2.5/850" 로 바꿉니다)
+ */
+function normalizeVoiceText(text) {
+  const NC = '0-9영공일이삼사오육륙칠팔구십백천만점';
+  const re = new RegExp(`([${NC}]+)\\s*에\\s*([${NC}]+)`, 'g');
+  return String(text || '').replace(re, '$1에$2');
+}
+
+/** "삼십 정" · "0.5 밀리" · "90 씨"처럼 띄어 쓴 숫자(수사) + 단위를 붙여 줌 ("삼십정" · "0.5밀리" · "90씨") */
 function joinSpacedUnits(seg) {
-  const re = new RegExp(`([0-9]+|[가-힣]+)\\s+(?=(?:${SPEC_UNIT_SRC}|${QTY_UNIT_SRC})(?=\\s|$))`, 'g');
-  return String(seg || '').replace(re, '$1');
+  const parts = String(seg || '').trim().split(/\s+/).filter(Boolean);
+  const unitRe = new RegExp(`^(?:${SPEC_UNIT_SRC}|${QTY_UNIT_SRC}|${STRENGTH_UNIT_SRC})$`);
+  const out = [];
+  for (let i = 0; i < parts.length; i++) {
+    let cur = parts[i];
+    // 앞 토큰이 온전한 숫자식(30 · 0.5 · 10/5 · 십에오 · 10에5)일 때만 뒤 단위와 붙입니다.
+    // ('십에오밀리'처럼 이미 단위가 붙은 토큰에 '티'가 또 붙지 않게)
+    while (i + 1 < parts.length && parseNumberExpr(cur) !== null && unitRe.test(parts[i + 1])) {
+      cur += parts[i + 1];
+      i++;
+    }
+    out.push(cur);
+  }
+  return out.join(' ');
 }
 
 function cleanToken(tok) {
@@ -100,14 +131,15 @@ function cleanToken(tok) {
 }
 
 function normalizeSpecUnit(unit) {
-  if (unit === '캡슐') return '캡슐';
+  if (unit === '캡슐' || unit === '캅셀' || unit === '캡' || unit === '씨' || unit === 'C' || unit === 'c') return '캡슐';
   if (unit === '포') return '포';
-  return '정'; // 정 · T · t · 탭
+  return '정'; // 정 · T · t · 탭 · 티
 }
 
 function normalizeStrengthUnit(unit) {
   const u = String(unit || '').toLowerCase();
-  if (u === '밀리그램' || u === '밀리그람' || u === 'mg') return 'mg';
+  if (u === '밀리그램' || u === '밀리그람' || u === '밀리' || u === 'mg') return 'mg';
+  if (u === '마이크로그램' || u === '마이크로그람' || u === '마이크로' || u === 'mcg' || u === 'ug' || u === 'µg') return 'mcg';
   if (u === 'ml') return 'ml';
   return u; // g, %
 }
@@ -116,7 +148,7 @@ function normalizeStrengthUnit(unit) {
 export function parseVoiceSegment(segment) {
   const raw = String(segment || '').trim();
   if (!raw) return null;
-  const text = joinSpacedUnits(raw);
+  const text = joinSpacedUnits(normalizeVoiceText(raw));
   const tokens = text.split(/\s+/).map(cleanToken).filter(Boolean);
   if (!tokens.length) return null;
 
@@ -140,6 +172,9 @@ export function parseVoiceSegment(segment) {
       if (isIntegerNumber(v)) { qty = v; qtyUnit = '통'; wantQty = false; continue; }
       wantQty = false;
     }
+
+    // 단독 발음 조각(티 · 씨 · 알 · 밀리 …)은 이름에 남기지 않습니다.
+    if (NOISE_TOKENS.has(tok)) continue;
 
     // 1) 수량 토큰: 육통 · 6통 · 두병 · 한박스 · 세개 …
     const qm = tok.match(qtyRe);

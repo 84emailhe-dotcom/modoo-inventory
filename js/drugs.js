@@ -6,10 +6,13 @@
 
 const PHARMACY_URL = './data/pharmacy_drugs.json';
 const NATIONWIDE_URL = './data/drug_master_light.json';
+// v2.7.1: 표준코드(EAN-13 880…) → { code: 보험코드 9자리, pack: 포장 규격(숫자) } 경량 매핑
+const GTIN_MAP_URL = './data/gtin_map.json';
 
 let drugs = null;          // 전체 검색용 (우리 약국 사입 품목이 앞에)
 let pharmacyDrugs = null;  // 우리 약국 사입 품목만
 let nationwideDrugs = null; // 전국 공개 마스터 중 우리 사입 목록에 없는 품목
+let gtinMap = null;        // 880… 표준코드 → 보험코드/포장규격
 let loadingPromise = null;
 
 function normalize(s) {
@@ -80,7 +83,11 @@ export function loadDrugs() {
     // 우리 약국 사입 목록 — 실패해도 전국 마스터만으로 계속 동작
     fetchJson(PHARMACY_URL).catch(() => ({ d: [] })),
     fetchJson(NATIONWIDE_URL),
-  ]).then(([pj, nj]) => {
+    // 표준코드 매핑 — 없어도 기존 gtin: 코드로 계속 동작
+    fetchJson(GTIN_MAP_URL).catch(() => ({})),
+  ]).then(([pj, nj, mj]) => {
+    gtinMap = (mj && typeof mj === 'object' && !Array.isArray(mj)) ? mj : {};
+    gtinMapCodeSet = null;
     pharmacyDrugs = (pj.d || []).map((row) => prepDrug({
       code: String(row[0] || ''), name: String(row[1] || ''),
       spec: String(row[2] || ''), unit: String(row[3] || ''),
@@ -234,6 +241,8 @@ export function matchDrugFromAI(item) {
 // ============================================================
 let gtinIndex = null;
 let insuranceIndex = null;
+let gtinMapCodeSet = null;
+let gtinMapCount = 0;
 
 function buildCodeIndexes() {
   if (gtinIndex) return;
@@ -256,19 +265,83 @@ function buildCodeIndexes() {
   addList(nationwideDrugs);
 }
 
+function ensureGtinMapIndex() {
+  if (gtinMapCodeSet) return;
+  gtinMapCodeSet = new Set();
+  gtinMapCount = 0;
+  const map = gtinMap || {};
+  for (const k of Object.keys(map)) {
+    gtinMapCount++;
+    const c = String((map[k] || {}).code || '');
+    if (c) gtinMapCodeSet.add(c);
+  }
+}
+
 /** 표준코드(GTIN) 보유 수 · 보험코드 보유 수 (매칭 범위 보고용) */
 export function barcodeStats() {
-  if (!drugs) return { gtin: 0, insurance: 0, pharmacyTotal: 0, pharmacyGtin: 0 };
-  buildCodeIndexes();
-  let pharmacyGtin = 0;
-  for (const d of pharmacyDrugs) {
-    if (String(d.code || '').toLowerCase().startsWith('gtin:')) pharmacyGtin++;
+  if (!drugs) {
+    return {
+      gtin: 0, insurance: 0, pharmacyTotal: 0, pharmacyGtin: 0,
+      gtinMap: 0, gtinMapCodes: 0, pharmacyMapped: 0, pharmacyMappedPct: 0,
+    };
   }
+  buildCodeIndexes();
+  ensureGtinMapIndex();
+  let pharmacyGtin = 0;
+  let pharmacyMapped = 0;
+  for (const d of pharmacyDrugs) {
+    const c = String(d.code || '');
+    if (c.toLowerCase().startsWith('gtin:')) {
+      pharmacyGtin++;
+      const g = c.slice(5).replace(/\D/g, '');
+      if (g && gtinIndex.has(g)) pharmacyMapped++; // 자체 gtin: 코드로 잡히는 사입 품목
+    } else if (/^\d{9}$/.test(c) && gtinMapCodeSet.has(c)) {
+      pharmacyMapped++; // v2.7.1 표준코드 매핑으로 잡히는 사입 품목
+    }
+  }
+  const pharmacyTotal = pharmacyDrugs ? pharmacyDrugs.length : 0;
   return {
     gtin: gtinIndex.size,
     insurance: insuranceIndex.size,
-    pharmacyTotal: pharmacyDrugs ? pharmacyDrugs.length : 0,
+    pharmacyTotal,
     pharmacyGtin,
+    gtinMap: gtinMapCount,
+    gtinMapCodes: gtinMapCodeSet.size,
+    pharmacyMapped,
+    pharmacyMappedPct: pharmacyTotal ? Math.round((pharmacyMapped / pharmacyTotal) * 1000) / 10 : 0,
+  };
+}
+
+// 포장 규격(포장내총수량) 숫자만 — 0/빈 값은 '모름'으로 보고 규격을 덮어쓰지 않습니다.
+function packNumber(pack) {
+  const s = String(pack == null ? '' : pack).replace(/[^\d]/g, '');
+  if (!s) return null;
+  const n = Number(s);
+  return Number.isFinite(n) && n > 0 ? s : null;
+}
+
+// 정·캡슐·포처럼 개수로 세는 규격만 바코드의 포장수로 정확히 바꿔 줍니다.
+// (예: 아보다트연질캡슐 90캡슐 품목의 30캡슐 바코드 → 30캡슐 · 엘칸정 60정/90정)
+// 크림(g/개)·점안액(mL/병)처럼 중량·용량 규격은 건드리지 않습니다.
+const COUNT_SPEC_UNITS = { '정': 1, '캡슐': 1, '포': 1 };
+function refineDrugByPack(drug, pack, ean) {
+  if (!drug) return null;
+  const pk = packNumber(pack);
+  if (!pk) return drug;
+  const unit = String(drug.unit || '').trim();
+  if (!COUNT_SPEC_UNITS[unit]) return drug;
+  const spec = String(drug.spec || '').trim();
+  const m = spec.match(/^(\d[\d,]*)\s*(정|캡슐|포|T|t|C|c)?$/);
+  if (!m) return drug;
+  if (m[1].replace(/,/g, '') === pk) return drug;
+  const newSpec = `${pk}${unit}`;
+  return {
+    ...drug,
+    spec: newSpec,
+    specText: newSpec,
+    barcodePack: pk,
+    baseSpec: drug.specText || spec,
+    barcodeEan: ean,
   };
 }
 
@@ -297,7 +370,24 @@ export function findDrugByBarcode(input) {
   } else if (/^\d{12}$/.test(raw)) {
     candidates.push('0' + raw);
   }
+  const map = gtinMap || {};
   for (const k of candidates) {
+    // 1순위(v2.7.1): 880… 표준코드 → 보험코드 매핑으로 사입 약품/전국 마스터 조회 + 포장 규격 보정
+    const mapped = Object.prototype.hasOwnProperty.call(map, k) ? map[k] : null;
+    if (mapped) {
+      const gtinHit = gtinIndex.get(k);
+      const insHit = insuranceIndex.get(String(mapped.code || ''));
+      let hit = null;
+      if (gtinHit && gtinHit.stocked) hit = gtinHit;       // 우리 약국 사입(gtin: 형식)
+      else if (insHit && insHit.stocked) hit = insHit;      // 우리 약국 사입(9자리 보험코드)
+      else if (gtinHit) hit = gtinHit;
+      else if (insHit) hit = insHit;
+      if (hit) {
+        const refined = refineDrugByPack(hit, mapped.pack, k);
+        return { ...refined, barcode: k, barcodeCode: String(mapped.code || '') };
+      }
+    }
+    // 2순위: 기존 gtin:880… 색인 (비급여 등 보험코드 없는 사입 품목)
     const hit = gtinIndex.get(k);
     if (hit) return hit;
   }
