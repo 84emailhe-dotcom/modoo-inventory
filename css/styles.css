@@ -294,6 +294,33 @@ main {
 .count-side { flex: 1; min-width: 0; font-size: 14px; color: var(--ink-2); line-height: 1.55; }
 .count-side b { color: var(--ink); font-weight: 800; font-variant-numeric: tabular-nums; }
 .count-tip { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+/* v2.9 · 세는 방식 전환 (정밀 AI ↔ 빠른 기본) · 폴백 안내 */
+.count-engine {
+  display: flex; align-items: center; gap: 8px;
+  margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line);
+}
+.count-engine-label { font-size: 12.5px; color: var(--muted); font-weight: 700; flex: none; }
+.engine-toggle {
+  display: inline-grid; grid-template-columns: 1fr 1fr; gap: 3px;
+  background: var(--surface-soft); border: 1px solid var(--line-strong);
+  border-radius: 999px; padding: 3px; flex: 1; min-width: 0;
+}
+.engine-btn {
+  border: 0; background: transparent; color: var(--muted);
+  border-radius: 999px; min-height: 34px; padding: 2px 8px;
+  font-size: 13px; font-weight: 800; white-space: nowrap;
+}
+.engine-btn.is-on { background: var(--accent); color: #fff; box-shadow: 0 1px 4px rgba(15, 126, 140, .25); }
+.engine-btn:disabled { opacity: .55; }
+.engine-note {
+  margin-top: 8px; font-size: 12.5px; line-height: 1.45;
+  color: var(--amber-dark); background: var(--amber-soft); border: 1px solid var(--amber-line);
+  border-radius: var(--radius-sm); padding: 7px 10px;
+}
+.ai-credit {
+  font-size: 11px; color: var(--muted-2); text-align: center; line-height: 1.5;
+  padding: 2px 8px 8px; word-break: break-word;
+}
 .count-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin-top: 12px; }
 
 /* ---------- 입력·검색·자동완성 ---------- */

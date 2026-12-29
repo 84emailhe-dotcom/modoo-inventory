@@ -1,13 +1,17 @@
 // 모두의 재고장 — 서비스 워커 (앱 껍데기 오프라인 캐시)
 // 약품 목록(data/drug_master_light.json · data/pharmacy_drugs.json · data/gtin_map.json)과 설정(js/config.js)은
 // 네트워크 우선으로 새로 받고, 실패하면 캐시 사용.
-const CACHE = 'modoo-inventory-v14';
+// v2.9: 정밀 AI 자산(assets/ai/ 약 34MB)은 install 프리캐시에서 제외하고,
+//       알약 카운터를 처음 실행할 때 js/ai_counter.js 가 캐시 `modoo-inventory-ai-v1` 에 지연 저장합니다.
+const CACHE = 'modoo-inventory-v15';
+const AI_CACHE = 'modoo-inventory-ai-v1';
 
 const PRECACHE = [
   './',
   './index.html',
   './css/styles.css',
   './js/app.js',
+  './js/ai_counter.js',
   './js/analyze.js',
   './js/barcode.js',
   './js/config.js',
@@ -45,7 +49,8 @@ self.addEventListener('activate', (ev) => {
     caches.keys()
       // 이 앱 전용 주소(/modoo-inventory/)의 캐시 중 modoo-inventory-* 접두 캐시만 정리합니다.
       // 다른 앱(모두의 카세트 등)의 캐시는 건드리지 않습니다.
-      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('modoo-inventory-') && k !== CACHE).map((k) => caches.delete(k))))
+      // v2.9: 정밀 AI 모델 캐시(modoo-inventory-ai-v1)는 앱 캐시 버전이 올라가도 유지합니다.
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('modoo-inventory-') && k !== CACHE && k !== AI_CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
@@ -69,6 +74,8 @@ self.addEventListener('fetch', (ev) => {
   const url = new URL(req.url);
   // 다른 출처(Supabase REST · Edge Function)는 서비스 워커가 가로채지 않습니다.
   if (url.origin !== self.location.origin) return;
+  // v2.9: 정밀 AI 자산(assets/ai/)은 js/ai_counter.js 가 Cache API `modoo-inventory-ai-v1` 로 직접 관리합니다.
+  if (url.pathname.includes('/assets/ai/')) return;
 
   // 약품 목록 · 설정 파일: 네트워크 먼저, 실패하면 캐시
   if (url.pathname.endsWith(DRUG_DATA) || url.pathname.endsWith(PHARMACY_DATA) || url.pathname.endsWith(GTIN_MAP) || url.pathname.endsWith(CONFIG_JS)) {

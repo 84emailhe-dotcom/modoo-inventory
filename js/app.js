@@ -4,6 +4,8 @@
 //  저장: 이 기기(IndexedDB) + (약국 코드가 있으면) Supabase 공용 재고장 자동 동기화
 // ============================================================
 import { analyzePills } from './counter.js';
+// v2.9: 정밀 AI 알약 카운터 (Kaggle YOLO11s FP16 · 2×2 타일 · ONNX Runtime Web WASM, 서버비 0원)
+import { analyzePillsAI, isAiSupported, AI_MODEL_CREDIT } from './ai_counter.js';
 import { getPhotoTime } from './exif.js';
 import { loadDrugs, searchDrugs, searchDrugsByName, matchDrugFromAI, matchDrugForVoice, findDrugByBarcode, barcodeStats, drugCount, stockedCount, getPharmacyDrugNames, normName as normDrugName } from './drugs.js';
 import { parseBarcode } from './barcode.js';
@@ -78,6 +80,9 @@ const cState = {
   takenAt: null, takenSource: 'now',
   drug: null, opened: true, busy: false,
   lastResult: null,
+  // v2.9: 세는 방식 — 기본값 'ai'(정밀 AI) · 사용자가 'canvas'(빠른 기본)로 바꾸면 기억
+  enginePref: 'ai', activeEngine: null, engineNote: '',
+  aiRunId: 0, runChain: null,
 };
 
 const sState = {
@@ -270,12 +275,136 @@ function updatePillCounts() {
   $('#pillResetBtn').disabled = cState.actions.length === 0;
 }
 
+// ---------- v2.9 · 세는 방식 (정밀 AI 기본 ↔ 빠른 기본 Canvas) ----------
+const ENGINE_PREF_KEY = 'modoo_inv_counter_engine_v1';
+function loadEnginePref() {
+  try {
+    const v = localStorage.getItem(ENGINE_PREF_KEY);
+    if (v === 'canvas' || v === 'ai') return v;
+  } catch (_) {}
+  return 'ai';
+}
+function saveEnginePref(v) {
+  try { localStorage.setItem(ENGINE_PREF_KEY, v); } catch (_) {}
+}
+function setPillBusyText(text) {
+  const t = $('#pillBusyText');
+  if (t) t.textContent = text;
+}
+function setEngineButtons(engine, disabled = false) {
+  const ai = $('#pillEngineAiBtn'), fast = $('#pillEngineFastBtn');
+  if (!ai || !fast) return;
+  ai.classList.toggle('is-on', engine === 'ai');
+  fast.classList.toggle('is-on', engine === 'canvas');
+  ai.setAttribute('aria-pressed', engine === 'ai' ? 'true' : 'false');
+  fast.setAttribute('aria-pressed', engine === 'canvas' ? 'true' : 'false');
+  ai.disabled = disabled; fast.disabled = disabled;
+}
+function setEngineNote(text) {
+  cState.engineNote = text || '';
+  const n = $('#pillEngineNote');
+  if (!n) return;
+  n.textContent = text || '';
+  n.hidden = !text;
+}
+
+function applyPillResult(res, engine) {
+  cState.lastResult = res;
+  cState.activeEngine = engine;
+  cState.detected = res.dots.map((d) => ({ ...d }));
+  cState.dots = res.dots.map((d) => ({ ...d }));
+  cState.detectedCount = res.dots.length;
+  const radii = res.dots.map((d) => d.r).filter((r) => r > 0).sort((a, b) => a - b);
+  cState.dotRadius = radii.length ? radii[Math.floor(radii.length / 2)] : Math.max(12, cState.origW * 0.012);
+  cState.actions = [];
+}
+
+// 한 번에 하나씩 순서대로 실행(사진을 빨리 바꿔도 ORT 세션이 겹쳐 돌지 않게)
+async function runPillAnalysis(engine, opts = {}) {
+  const runId = ++cState.aiRunId;
+  cState.busy = true;
+  $('#pillBusy').hidden = false;
+  setEngineButtons(cState.enginePref, true);
+  setEngineNote('');
+  const task = async () => {
+    if (runId !== cState.aiRunId) return;
+    let usedEngine = engine;
+    let res = null;
+    try {
+      if (engine === 'ai') {
+        if (!isAiSupported()) throw new Error('AI 미지원 브라우저');
+        setPillBusyText('AI 모델 준비 중… 0%');
+        res = await analyzePillsAI(cState.img, {
+          onProgress: (p) => {
+            if (runId !== cState.aiRunId) return;
+            if (p.phase === 'loading') setPillBusyText(`AI 모델 준비 중… ${p.percent}%`);
+          },
+          onTile: (i, n) => {
+            if (runId !== cState.aiRunId) return;
+            setPillBusyText(`정밀 AI로 세는 중… ${i}/${n}`);
+          },
+        });
+        usedEngine = 'ai';
+      } else {
+        setPillBusyText('세는 중…');
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        res = analyzePills(cState.img);
+        usedEngine = 'canvas';
+      }
+    } catch (err) {
+      if (runId !== cState.aiRunId) return;
+      if (engine === 'ai' && opts.autoFallback !== false) {
+        // v2.9: 네트워크 오프라인 · WebAssembly 실패 등 → 기존 v2.8.2 Canvas 로 자동 폴백
+        console.warn('정밀 AI 로드 실패 → 기본 인식으로 폴백', err);
+        try {
+          setPillBusyText('기본 인식으로 세는 중…');
+          await new Promise((r) => setTimeout(r, 30));
+          res = analyzePills(cState.img);
+          usedEngine = 'canvas';
+        } catch (e2) {
+          console.error('pill analyze failed', e2);
+          showToast('알약을 세다가 문제가 생겼어요. 사진을 다시 찍어 주세요.');
+        }
+      } else {
+        console.error('pill analyze failed', err);
+        showToast('알약을 세다가 문제가 생겼어요. 사진을 다시 찍어 주세요.');
+      }
+    }
+    if (runId !== cState.aiRunId) return;
+    if (res) applyPillResult(res, usedEngine);
+    cState.busy = false;
+    $('#pillBusy').hidden = true;
+    setEngineButtons(usedEngine, false);
+    if (usedEngine === 'canvas' && engine === 'ai' && opts.autoFallback !== false) {
+      setEngineNote('AI 모델을 불러오지 못해 기본 인식으로 셌어요');
+    }
+    renderPillCanvas();
+    updatePillCounts();
+  };
+  cState.runChain = (cState.runChain || Promise.resolve()).catch(() => {}).then(task);
+  await cState.runChain;
+}
+
+async function onPillEngineClick(pref) {
+  if (cState.busy) return;
+  cState.enginePref = pref;
+  saveEnginePref(pref);
+  if (!cState.img) { setEngineButtons(pref, false); return; }
+  if (cState.activeEngine === pref && !cState.engineNote) { setEngineButtons(pref, false); return; }
+  await runPillAnalysis(pref, { autoFallback: pref === 'ai' });
+}
+
 function resetPillFlow() {
   if (cState.imgUrl) { try { URL.revokeObjectURL(cState.imgUrl); } catch (_) {} }
+  cState.aiRunId++;
   cState.img = null; cState.imgUrl = null; cState.origW = 0; cState.origH = 0;
   cState.dots = []; cState.detected = []; cState.actions = []; cState.detectedCount = 0;
   cState.takenAt = null; cState.takenSource = 'now';
   cState.drug = null; cState.opened = true; cState.busy = false; cState.lastResult = null;
+  cState.activeEngine = null;
+  setEngineNote('');
+  setEngineButtons(cState.enginePref, false);
+  setPillBusyText('세는 중…');
   $('#pillStageWrap').hidden = true;
   $('#pillCountCard').hidden = true;
   $('#pillSaveCard').hidden = true;
@@ -325,30 +454,15 @@ async function handlePillFile(file) {
   $('#pillCountCard').hidden = false;
   $('#pillSaveCard').hidden = false;
   $('#pillBusy').hidden = false;
+  setPillBusyText('세는 중…');
   $('#pillPhotoCaption').textContent =
     `촬영 시각 ${fmtTime(cState.takenAt)} · ${info.source === 'exif' ? '사진 정보(EXIF)' : '지금 시각'}`;
   updatePillCounts();
 
-  // 화면에 "세는 중…"을 먼저 그린 뒤 감지 실행
+  // 화면에 "세는 중…"을 먼저 그린 뒤 감지 실행 (v2.9: 기본값 = 정밀 AI, 실패하면 Canvas 자동 폴백)
   await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-  cState.busy = true;
-  try {
-    const res = analyzePills(cState.img);
-    cState.lastResult = res;
-    cState.detected = res.dots.map((d) => ({ ...d }));
-    cState.dots = res.dots.map((d) => ({ ...d }));
-    cState.detectedCount = res.dots.length;
-    const radii = res.dots.map((d) => d.r).filter((r) => r > 0).sort((a, b) => a - b);
-    cState.dotRadius = radii.length ? radii[Math.floor(radii.length / 2)] : Math.max(12, cState.origW * 0.012);
-    cState.actions = [];
-  } catch (err) {
-    console.error('pill analyze failed', err);
-    showToast('알약을 세다가 문제가 생겼어요. 사진을 다시 찍어 주세요.');
-  }
   cState.busy = false;
-  $('#pillBusy').hidden = true;
-  renderPillCanvas();
-  updatePillCounts();
+  await runPillAnalysis(cState.enginePref, { autoFallback: true });
 }
 
 function onPillCanvasClick(ev) {
@@ -3413,6 +3527,9 @@ function bindEvents() {
   $('#pillCanvas').addEventListener('click', onPillCanvasClick);
   $('#pillUndoBtn').addEventListener('click', undoPillAction);
   $('#pillResetBtn').addEventListener('click', resetPillDots);
+  // v2.9: 정밀 AI ↔ 빠른 기본 전환 (같은 사진을 고른 방식으로 다시 셈)
+  $('#pillEngineAiBtn').addEventListener('click', () => onPillEngineClick('ai'));
+  $('#pillEngineFastBtn').addEventListener('click', () => onPillEngineClick('canvas'));
   $('#pillOpenedBtn').addEventListener('click', () => setPillOpened(true));
   $('#pillSealedBtn').addEventListener('click', () => setPillOpened(false));
   $('#pillDrugClear').addEventListener('click', () => setPillDrug(null));
@@ -3666,7 +3783,9 @@ function bindEvents() {
 // 시작
 // ============================================================
 async function init() {
+  cState.enginePref = loadEnginePref();
   bindEvents();
+  setEngineButtons(cState.enginePref, false);
   renderAreaChips();
   renderShelfItems();
   updateAutoButton();
@@ -3697,6 +3816,10 @@ async function init() {
     shelf: sState,
     getDots: () => cState.dots.map((d) => ({ x: d.x, y: d.y, r: d.r, kind: d.kind })),
     analyzePills,
+    analyzePillsAI,
+    aiCredit: AI_MODEL_CREDIT,
+    runPillAnalysis,
+    onPillEngineClick,
     matchDrugFromAI,
     matchDrugForVoice,
     findDrugByBarcode,

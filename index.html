@@ -61,7 +61,7 @@
         <div class="stage-wrap" id="pillStageWrap" hidden>
           <div class="stage-badge" aria-live="polite"><span>총</span> <b id="pillTotalChip">0</b><span>정</span></div>
           <div class="stage-busy" id="pillBusy" hidden>
-            <span class="spinner" aria-hidden="true"></span>세는 중…
+            <span class="spinner" aria-hidden="true"></span><span id="pillBusyText">세는 중…</span>
           </div>
           <canvas id="pillCanvas" class="pill-canvas" aria-label="알약 사진과 감지된 초록 점. 빈 곳을 누르면 알약을 더하고, 초록 점을 누르면 뺍니다."></canvas>
           <div class="stage-foot">
@@ -83,6 +83,14 @@
             <div class="count-tip">사진의 초록 점을 눌러 맞춰 보세요</div>
           </div>
         </div>
+        <div class="count-engine">
+          <span class="count-engine-label">세는 방식</span>
+          <div class="engine-toggle" role="group" aria-label="알약 세는 방식">
+            <button type="button" class="engine-btn is-on" id="pillEngineAiBtn" aria-pressed="true">정밀 AI</button>
+            <button type="button" class="engine-btn" id="pillEngineFastBtn" aria-pressed="false">빠른 기본</button>
+          </div>
+        </div>
+        <p class="engine-note" id="pillEngineNote" hidden></p>
         <div class="count-actions">
           <button type="button" class="btn btn-outline btn-mid" id="pillUndoBtn" disabled>되돌리기</button>
           <button type="button" class="btn btn-outline btn-mid" id="pillResetBtn" disabled>초기화</button>
@@ -115,6 +123,8 @@
           <button type="button" class="btn btn-primary btn-big btn-save" id="pillSaveBtn">재고장에 저장</button>
         </div>
       </div>
+
+      <p class="ai-credit">Pill AI: alexanderyyy/yolo11s-pills-detection-832x832 (Kaggle)</p>
     </section>
 
     <!-- ===================== 탭 2 · 약장 재고 (v2.7: 바코드 스캔 · 말로 부르기 메인 + 사진은 보조로 접힘) ===================== -->
@@ -253,6 +263,7 @@
   </div>
 </div>
 
+<!-- v2.9 · 알약 카운터 기본값 = 정밀 AI (Kaggle YOLO11s FP16 19.06MB · 2×2 타일 · ONNX Runtime Web WASM, 로컬 assets/ai 지연 로드 + Cache API 보관) · 실패 시 Canvas 자동 폴백 · 정밀 AI/빠른 기본 전환 -->
 <!-- v2.8.2 · 알약 카운터: 흰색 타원형·분할선 정제 1알=1점 보정 · ATC 카세트 리필 메모(영점) UI 제거 -->
 <!-- v2.8.1 · 재고장 기록 수정 바텀시트 (기존 id 그대로 저장 · 촬영 시각 보존) -->
 <div class="sheet-backdrop" id="editSheet" hidden>
