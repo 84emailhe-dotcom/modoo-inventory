@@ -272,6 +272,15 @@ main {
   padding-top: 6px;
 }
 .stage-caption { font-size: 12.5px; color: var(--muted); }
+.stage-foot .stage-caption { flex: 1; min-width: 0; }
+.stage-actions { display: flex; align-items: center; gap: 4px; flex: none; }
+.pill-retake-btn {
+  border: 1.5px solid var(--accent); background: var(--accent); color: #fff;
+  font-size: 13px; font-weight: 800; min-height: 38px; padding: 0 12px;
+  border-radius: 999px; white-space: nowrap; flex: none;
+}
+.pill-retake-btn:active { background: var(--accent-dark); }
+.stage-actions .link-btn { white-space: nowrap; flex: none; }
 
 /* ---------- 합계 카드 ---------- */
 .count-card { padding: 15px 15px 13px; }
@@ -980,3 +989,59 @@ details.photo-fallback > .photo-fallback-body {
   .btn-hero { font-size: 15px; min-height: 60px; }
   .btn-hero .hero-icon { font-size: 18px; }
 }
+
+/* ============================================================
+   v2.8.1 — 합산 통합 카드 '수정' 버튼 · 기록 수정 바텀시트
+   ============================================================ */
+.sum-head { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.sum-head .sum-title { flex: 1; min-width: 0; }
+.rec-edit {
+  border: 1px solid var(--accent-line); background: var(--surface); color: var(--accent-dark);
+  font-size: 12.5px; font-weight: 800; padding: 6px 10px; border-radius: 9px;
+  flex: none; min-height: 34px; white-space: nowrap;
+}
+.rec-edit:active { background: var(--accent-soft); }
+
+.edit-sheet { gap: 8px; max-height: 88vh; overflow-x: hidden; }
+#editPickView { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+.edit-pick-list { flex: 1; min-height: 0; max-height: 52vh; overflow-y: auto; overflow-x: hidden; }
+.edit-pick-item { width: 100%; text-align: left; }
+#editFormView { display: flex; flex-direction: column; gap: 8px; min-height: 0; flex: 1; overflow: hidden; }
+.edit-scroll {
+  flex: 1; min-height: 0;
+  overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
+  display: flex; flex-direction: column; gap: 12px; padding: 2px 2px 4px;
+}
+.edit-drug {
+  display: flex; align-items: center; gap: 8px; min-width: 0;
+  background: var(--surface-soft); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 10px;
+}
+.edit-drug-text { flex: 1; min-width: 0; }
+.edit-drug-name { font-size: 15px; font-weight: 800; color: var(--ink); line-height: 1.35; overflow-wrap: anywhere; }
+.edit-drug-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.edit-drug-btn { flex: none; min-height: 42px; font-size: 13.5px; padding: 0 10px; }
+.edit-search { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.edit-search .sheet-list { min-height: 90px; max-height: 32vh; }
+.edit-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.edit-field .field-label { margin-bottom: 0; }
+.edit-qty-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.edit-qty-input, .edit-open-input {
+  width: 100%; min-width: 0; max-width: 180px; min-height: 52px; text-align: center;
+  border: 2px solid var(--accent); border-radius: 13px; background: #fff; color: var(--ink);
+  font-size: 26px; font-weight: 800; font-variant-numeric: tabular-nums; padding: 0 6px;
+  -webkit-appearance: none; appearance: none;
+}
+.edit-open-input { max-width: 150px; font-size: 22px; border-color: var(--line-strong); }
+.edit-qty-input:focus, .edit-open-input:focus { outline: none; box-shadow: 0 0 0 3px rgba(15, 126, 140, .16); }
+.edit-qty-input::-webkit-outer-spin-button,
+.edit-qty-input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.edit-qty-unit { font-size: 16px; font-weight: 800; color: var(--muted); flex: none; }
+.edit-step-btns { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
+.edit-step-btns.cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.edit-step-btns .qty-btn { min-height: 46px; font-size: 16px; }
+.edit-hint { font-size: 12px; color: var(--muted); line-height: 1.45; }
+.edit-foot { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; flex: none; padding-top: 2px; }
+.edit-del-btn { color: var(--danger); border-color: #F0C9C9; }
+.edit-del-btn:active { background: var(--danger-soft); }
+

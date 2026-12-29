@@ -15,6 +15,37 @@
 // ============================================================
 
 const SINO_DIGIT = { 영: 0, 공: 0, 일: 1, 이: 2, 삼: 3, 사: 4, 오: 5, 육: 6, 륙: 6, 칠: 7, 팔: 8, 구: 9 };
+
+// ============================================================
+// v2.8.1 · 영문 제형 약어 → 한글 표기 자동 변환
+//   예) 글루코파지XR서방정 / 글루코파지xr서방정 → 글루코파지엑스알서방정
+//   · 우리 약국 사입 약품명은 한글 표기(엑스알·에스알…)가 많아 매칭률을 높입니다
+//   · mg / mcg / mL 같은 단위는 건드리지 않습니다
+// ============================================================
+const MED_ABBREV = [
+  ['ODT', '오디티'], ['HCT', '에이치씨티'],
+  ['XR', '엑스알'], ['SR', '에스알'], ['ER', '이알'], ['CR', '씨알'],
+  ['DR', '디알'], ['MR', '엠알'], ['XL', '엑스엘'], ['LA', '엘에이'],
+  ['OD', '오디'], ['IR', '아이알'], ['DS', '디에스'], ['F', '에프'],
+];
+export function toKoreanAbbrev(text) {
+  let s = String(text || '');
+  if (!/[a-zA-Z]/.test(s)) return s;
+  // 단위(mg · mcg · ug · mL · g)는 건드리지 않도록 잠시 보호
+  const units = [];
+  s = s.replace(/(mcg|mg|ug|μg|µg|ml|g)(?![a-zA-Z])/gi, (m) => {
+    units.push(m);
+    return `\u0002${units.length - 1}\u0003`;
+  });
+  s = s.replace(/(^|[^a-zA-Z])(ODT|HCT|XR|SR|ER|CR|DR|MR|XL|LA|OD|IR|DS|F)(?![a-zA-Z])/gi, (all, pre, m) => {
+    const up = m.toUpperCase();
+    const hit = MED_ABBREV.find(([k]) => k === up);
+    return pre + (hit ? hit[1] : m);
+  });
+  s = s.replace(/\u0002(\d+)\u0003/g, (_, i) => units[Number(i)]);
+  return s;
+}
+
 const SINO_UNIT = { 십: 10, 백: 100, 천: 1000, 만: 10000 };
 const NATIVE = {
   하나: 1, 한: 1, 둘: 2, 두: 2, 셋: 3, 세: 3, 넷: 4, 네: 4,
@@ -227,7 +258,7 @@ export function parseVoiceSegment(segment) {
     strength = String(bareInts[bareInts.length - 1]);
   }
 
-  const name = nameTokens.join(' ').trim();
+  const name = toKoreanAbbrev(nameTokens.join(' ').trim());
   if (!name) return null;
   return {
     raw,

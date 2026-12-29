@@ -66,7 +66,10 @@
           <canvas id="pillCanvas" class="pill-canvas" aria-label="알약 사진과 감지된 초록 점. 빈 곳을 누르면 알약을 더하고, 초록 점을 누르면 뺍니다."></canvas>
           <div class="stage-foot">
             <span class="stage-caption" id="pillPhotoCaption"></span>
-            <button type="button" class="link-btn" id="pillChangeBtn">다른 사진</button>
+            <span class="stage-actions">
+              <button type="button" class="pill-retake-btn" id="pillRetakeBtn">다시 찍기</button>
+              <button type="button" class="link-btn" id="pillChangeBtn">다른 사진</button>
+            </span>
           </div>
         </div>
       </div>
@@ -248,6 +251,75 @@
     <p class="sheet-sub" id="replaceSheetSub"></p>
     <input type="search" id="replaceDrugSearch" class="input input-big sheet-search" placeholder="약품명 검색 (예: 글리아타민정)" autocomplete="off" enterkeyhint="search" aria-label="약품 바꾸기">
     <ul class="sheet-list" id="replaceDrugList" role="listbox" aria-label="약품 바꾸기 검색 결과" hidden></ul>
+  </div>
+</div>
+
+<!-- v2.8.1 · 재고장 기록 수정 바텀시트 (기존 id 그대로 저장 · 촬영 시각 보존) -->
+<div class="sheet-backdrop" id="editSheet" hidden>
+  <div class="sheet edit-sheet" role="dialog" aria-modal="true" aria-label="재고 기록 수정">
+    <div class="sheet-head">
+      <h2 class="sheet-title" id="editSheetTitle">기록 수정</h2>
+      <button type="button" class="sheet-close" id="editSheetClose">닫기</button>
+    </div>
+
+    <!-- 품목별 합계 카드에 원본 기록이 2건 이상일 때: 어떤 기록을 고칠지 고르기 -->
+    <div id="editPickView" hidden>
+      <p class="sheet-sub" id="editPickSub"></p>
+      <ul class="sheet-list edit-pick-list" id="editPickList" role="listbox" aria-label="수정할 기록 고르기"></ul>
+    </div>
+
+    <!-- 기록 1건 수정 폼 -->
+    <div id="editFormView" hidden>
+      <p class="sheet-sub" id="editFormSub"></p>
+      <div class="edit-scroll" id="editFormBody">
+        <div class="edit-drug">
+          <div class="edit-drug-text">
+            <div class="edit-drug-name" id="editDrugName"></div>
+            <div class="edit-drug-sub" id="editDrugSub"></div>
+          </div>
+          <button type="button" class="btn btn-outline btn-mid edit-drug-btn" id="editDrugChangeBtn">약품 바꾸기</button>
+        </div>
+        <div class="edit-search" id="editDrugSearchWrap" hidden>
+          <input type="search" id="editDrugSearch" class="input sheet-search" placeholder="약품명 검색 (예: 글리아타민정)" autocomplete="off" enterkeyhint="search" aria-label="약품 바꾸기">
+          <ul class="sheet-list" id="editDrugList" role="listbox" aria-label="약품 바꾸기 검색 결과" hidden></ul>
+        </div>
+
+        <div class="edit-field edit-qty-field">
+          <label class="field-label" for="editQtyInput" id="editQtyLabel">완통</label>
+          <div class="edit-qty-row">
+            <input type="number" id="editQtyInput" class="edit-qty-input" inputmode="numeric" min="0" max="9999" step="1" autocomplete="off">
+            <span class="edit-qty-unit" id="editQtyUnit">통</span>
+          </div>
+          <div class="edit-step-btns" id="editStepBtns"></div>
+        </div>
+
+        <div class="edit-field" id="editOpenField">
+          <label class="field-label" for="editOpenInput">개봉 (낱알)</label>
+          <div class="edit-qty-row">
+            <input type="text" id="editOpenInput" class="edit-open-input" inputmode="numeric" autocomplete="off">
+            <span class="edit-qty-unit" id="editOpenUnit">정</span>
+          </div>
+        </div>
+
+        <div class="edit-field" id="editOpenedField" hidden>
+          <span class="field-label">상태</span>
+          <div class="seg" role="group" aria-label="개봉 여부">
+            <button type="button" class="seg-btn is-on" id="editOpenedBtn" aria-pressed="true">개봉 · 낱알</button>
+            <button type="button" class="seg-btn" id="editSealedBtn" aria-pressed="false">미개봉 · 통째</button>
+          </div>
+        </div>
+
+        <div class="edit-field">
+          <label class="field-label" for="editSpecInput">규격</label>
+          <input type="text" id="editSpecInput" class="input" placeholder="예: 500캡슐, 100정/병" autocomplete="off">
+          <p class="edit-hint" id="editSpecHint">숫자만 적으면 약 단위(정/캡슐)를 붙여 저장해요. 예: 500 → 500캡슐</p>
+        </div>
+      </div>
+      <div class="edit-foot">
+        <button type="button" class="btn btn-primary btn-mid" id="editSaveBtn">저장</button>
+        <button type="button" class="btn btn-outline btn-mid edit-del-btn" id="editDeleteBtn">삭제</button>
+      </div>
+    </div>
   </div>
 </div>
 

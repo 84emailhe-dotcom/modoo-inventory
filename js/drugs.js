@@ -4,6 +4,8 @@
 //  v2.4: 사진 자동 인식은 우리 약국이 실제로 사입한 약품(data/pharmacy_drugs.json)을 1순위로 맞추고,
 //        없을 때만 전국 공개 마스터로 내려갑니다.
 
+import { toKoreanAbbrev } from './voice_parse.js';
+
 const PHARMACY_URL = './data/pharmacy_drugs.json';
 const NATIONWIDE_URL = './data/drug_master_light.json';
 // v2.7.1: 표준코드(EAN-13 880…) → { code: 보험코드 9자리, pack: 포장 규격(숫자) } 경량 매핑
@@ -21,14 +23,15 @@ function normalize(s) {
 
 // 함량 표기 통일: ㎎/밀리그램→mg, ㎍→mcg, ㎖/밀리리터→ml, 그램→g, 공백·괄호·기호 제거
 export function normName(s) {
-  return String(s || '').toLowerCase()
+  // v2.8.1: 영문 제형 약어(XR·SR·ODT…) → 한글 표기(엑스알·에스알·오디티…)로 통일
+  return toKoreanAbbrev(String(s || '').toLowerCase()
     .replace(/밀리그램|밀리그람/g, 'mg')
     .replace(/마이크로그램|마이크로그람/g, 'mcg')
     .replace(/밀리리터|밀리리트/g, 'ml')
     .replace(/그램|그람/g, 'g')
     .replace(/㎎/g, 'mg')
     .replace(/㎍|µg|μg/gi, 'mcg')
-    .replace(/㎖/g, 'ml')
+    .replace(/㎖/g, 'ml'))
     .replace(/[\s\u00a0]+/g, '')
     .replace(/[()[\]{}_·・+,:'"~]/g, '')
     .replace(/-+/g, '');

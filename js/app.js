@@ -7,7 +7,7 @@ import { analyzePills } from './counter.js';
 import { getPhotoTime } from './exif.js';
 import { loadDrugs, searchDrugs, searchDrugsByName, matchDrugFromAI, matchDrugForVoice, findDrugByBarcode, barcodeStats, drugCount, stockedCount, getPharmacyDrugNames, normName as normDrugName } from './drugs.js';
 import { parseBarcode } from './barcode.js';
-import { parseVoiceText } from './voice_parse.js';
+import { parseVoiceText, toKoreanAbbrev } from './voice_parse.js';
 import { analyzeShelfPhoto, analyzeShelfAudio, isAnalyzeReady } from './analyze.js';
 import {
   putRecord, getAllRecords, deleteRecord,
@@ -448,9 +448,11 @@ async function savePillRecord() {
     return;
   }
   await refreshRecords();
+  // v2.8.1: 약품 단위 표기 통일 (캡슐 약은 '캡슐'로)
+  const pillUnit = unitFromSpec(cState.drug.specText) || unitFromName(cState.drug.name) || '정';
   showToast(res && res.pending
-    ? `이 기기에 저장했어요 · ${cState.drug.name} ${qty}정 (연결되면 자동으로 올라가요)`
-    : `재고장에 저장했어요 · ${cState.drug.name} ${qty}정`, 2800);
+    ? `이 기기에 저장했어요 · ${cState.drug.name} ${qty}${pillUnit} (연결되면 자동으로 올라가요)`
+    : `재고장에 저장했어요 · ${cState.drug.name} ${qty}${pillUnit}`, 2800);
   resetPillFlow();
 }
 
@@ -1682,7 +1684,8 @@ function setVoiceMicUi() {
 /** Gemini 항목 → 기존 voice 미리보기/추가 파이프라인이 쓰는 item 모양 */
 function toVoiceItem(it) {
   const src = it || {};
-  const name = String(src.name || '').trim();
+  // v2.8.1: Gemini 항목도 영문 약어 → 한글 표기 (예: 글루코파지XR서방정 → 글루코파지엑스알서방정)
+  const name = toKoreanAbbrev(String(src.name || '').trim());
   return {
     raw: name,
     name,
@@ -1859,7 +1862,8 @@ async function toggleGeminiRecording() {
 }
 
 function applyGeminiVoiceResult(res) {
-  const transcript = String((res && res.transcript) || '').trim();
+  // v2.8.1: 받아쓴 원문(transcript)도 영문 약어 → 한글 표기로 보여 줌
+  const transcript = toKoreanAbbrev(String((res && res.transcript) || '').trim());
   const rawItems = (res && Array.isArray(res.items)) ? res.items : [];
   const items = rawItems.map(toVoiceItem).filter((it) => it.name);
   const area = $('#voiceText');
@@ -1990,7 +1994,7 @@ function startLocalSpeechListening() {
       }
       const a = $('#voiceText');
       const base = vState.speechBase ? vState.speechBase + ' ' : '';
-      if (a) a.value = (base + finalText + interim).trim();
+      if (a) a.value = toKoreanAbbrev((base + finalText + interim).trim());
       vState.geminiItems = null;
       updateVoicePreview();
     };
@@ -2640,6 +2644,13 @@ function buildRecordCard(r) {
   const time = el('time', 'rec-time', `촬영 ${fmtTime(r.takenAt)}`);
   time.dateTime = r.takenAt || '';
   top.append(time);
+  // v2.8.1: 개별 기록 카드에도 '수정' 버튼 (삭제 옆)
+  const edit = el('button', 'rec-edit', '수정');
+  edit.type = 'button';
+  edit.dataset.action = 'rec-edit';
+  edit.dataset.id = r.id;
+  edit.setAttribute('aria-label', `${r.drugName || '기록'} 수정`);
+  top.append(edit);
   const del = el('button', 'rec-del', '삭제');
   del.type = 'button';
   del.dataset.action = 'rec-del';
@@ -2652,8 +2663,9 @@ function buildRecordCard(r) {
 
   const stats = el('div', 'rec-stats');
   if (r.kind === 'pill') {
-    stats.append(statBox('총', r.qty, '정', true));
-    stats.append(statBox('자동 감지', r.detectedQty, '정', false));
+    const pillUnit = recordUnitOf(r);
+    stats.append(statBox('총', r.qty, pillUnit, true));
+    stats.append(statBox('자동 감지', r.detectedQty, pillUnit, false));
     const adj = (r.qty || 0) - (r.detectedQty || 0);
     const adjStat = el('span', 'stat');
     adjStat.append(document.createTextNode('손보정 '));
@@ -2711,17 +2723,45 @@ function buildRecordCard(r) {
 }
 
 // v2.5: 재고장 기록 기본 화면 = 품목별 합계
-//  · 약장 재고는 보험코드 + 규격(30C/30캡슐처럼 같은 규격은 통일), 보험코드가 없으면
-//    약품명(공백 제거 · 소문자) + 규격으로 묶어 완통 수와 총수량(개봉 잔여 포함)을 합산합니다.
-//  · 알약 카운터 기록은 알약 수량을 따로 합산합니다.
-//  · 원본 개별 기록(촬영 시각 · 삭제)은 '개별 기록' 전환에서 그대로 보고, CSV 내보내기도 원본 그대로입니다.
+//  · 약장 재고·알약 카운터를 보험코드 + 규격(30C/30캡슐처럼 같은 규격은 통일)으로 묶어 한 카드로 합산합니다
+//    (보험코드가 없으면 약품명(공백 제거 · 소문자) + 규격).
+//  · v2.8.1: kind 분리를 없애 알약 카운터 + 약장 재고를 자동 합산하고,
+//    캡슐/정/포 등 실제 단위를 규격·약품명에서 추출해 표기를 통일합니다.
+//  · 원본 개별 기록(촬영 시각 · 수정 · 삭제)은 '개별 기록' 전환에서 그대로 보고, CSV 내보내기도 원본 그대로입니다.
+function unitFromSpec(spec) {
+  const s = String(spec || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s.includes('캡슐') || /캡(?=$|[\s\/·(])/.test(s) || /\d\s*c(?=$|[\s\/·(])/.test(s)) return '캡슐';
+  if (s.includes('포') || /\d\s*p(?=$|[\s\/·(])/.test(s)) return '포';
+  if (s.includes('ml') || s.includes('시럽')) return 'mL';
+  if (s.includes('정') || /\d\s*t(?=$|[\s\/·(])/.test(s)) return '정';
+  return '';
+}
+function unitFromName(name) {
+  const s = String(name || '');
+  if (s.includes('캡슐')) return '캡슐';
+  if (/포$/.test(s.replace(/\s+/g, ''))) return '포';
+  if (s.includes('시럽')) return 'mL';
+  return '';
+}
+// 기록 1건의 표시 단위 — 약장 기록은 저장된 unit, 알약 카운터 기록은 규격·약품명에서 추출
+function recordUnitOf(r) {
+  if (r.kind === 'pill') {
+    return unitFromSpec(r.spec) || unitFromName(r.drugName) || '정';
+  }
+  const u = String(r.unit || '').trim();
+  if (u) return u;
+  return unitFromSpec(r.spec) || unitFromName(r.drugName) || '정';
+}
+
 function summaryKeyOf(r) {
   const code = String(r.drugCode || '').trim();
-  const spec = normSpecKey(r.spec, r.unit);
+  const spec = normSpecKey(r.spec, recordUnitOf(r));
   const base = code
     ? `code:${code}`
     : `name:${String(r.drugName || '').toLowerCase().replace(/\s+/g, '')}`;
-  return `${r.kind === 'pill' ? 'pill' : 'shelf'}|${base}|${spec}`;
+  // v2.8.1: kind(pill/shelf) 분리 없이 보험코드 + 규격만으로 합칩니다
+  return `${base}|${spec}`;
 }
 
 function buildSummaryGroups(records) {
@@ -2732,25 +2772,48 @@ function buildSummaryGroups(records) {
     if (!g) {
       g = {
         key,
-        kind: r.kind === 'pill' ? 'pill' : 'shelf',
         drugName: r.drugName || '(약품명 없음)',
         drugCode: r.drugCode || '',
-        spec: normalizeSpecInput(r.spec, r.unit || '정'),
-        unit: r.unit || '정',
+        spec: '',
+        specNumeric: true,
+        unit: '',
+        shelfUnit: '',
+        pillUnit: '',
         bottles: 0, openQty: 0, totalQty: 0, hasTotalQty: false, pillQty: 0,
+        shelfCount: 0, pillCount: 0,
+        records: [],
       };
       map.set(key, g);
     }
-    if (g.kind === 'pill') {
+    g.records.push(r);
+    if (r.kind === 'pill') {
+      g.pillCount += 1;
       g.pillQty += Number(r.qty) || 0;
+      if (!g.pillUnit) g.pillUnit = recordUnitOf(r);
     } else {
+      g.shelfCount += 1;
       g.bottles += Number(r.fullBottles) || 0;
       g.openQty += Number(r.openQty) || 0;
+      const u = String(r.unit || '').trim() || recordUnitOf(r);
+      if (!g.shelfUnit) g.shelfUnit = u;
       if (r.totalQty !== null && r.totalQty !== undefined && Number.isFinite(Number(r.totalQty))) {
         g.totalQty += Number(r.totalQty);
         g.hasTotalQty = true;
       }
     }
+    // 표시 규격은 숫자만 있는 것보다 단위가 붙은 규격을 우선합니다
+    const rawSpec = String(r.spec || '').trim();
+    const rawNumeric = /^\d[\d,]*$/.test(rawSpec);
+    if (!g.spec || (g.specNumeric && rawSpec && !rawNumeric)) {
+      const u = g.shelfUnit || g.pillUnit || recordUnitOf(r);
+      g.spec = normalizeSpecInput(rawSpec, u);
+      g.specNumeric = rawNumeric;
+    }
+  }
+  for (const g of map.values()) {
+    // 같은 그룹 안에 약장 기록 단위가 있으면 그 단위를 우선 사용
+    g.unit = g.shelfUnit || g.pillUnit || '정';
+    if (g.spec && g.specNumeric) g.spec = normalizeSpecInput(g.spec, g.unit);
   }
   return Array.from(map.values()).sort((a, b) =>
     a.drugName.localeCompare(b.drugName, 'ko') || String(a.spec).localeCompare(String(b.spec), 'ko'));
@@ -2759,29 +2822,375 @@ function buildSummaryGroups(records) {
 function buildSummaryCard(g) {
   const card = el('article', 'sum-card');
   card.dataset.key = g.key;
+  const head = el('div', 'sum-head');
   const title = el('div', 'sum-title');
   title.append(el('div', 'rec-name', g.drugName));
+  const mixed = g.pillCount > 0 && g.shelfCount > 0;
+  const pillOnly = g.pillCount > 0 && g.shelfCount === 0;
   const subParts = [];
-  if (g.kind === 'pill') subParts.push('알약 카운터');
+  if (pillOnly) subParts.push('알약 카운터');
   subParts.push(drugCodeText(g.drugCode));
   if (g.spec) subParts.push(g.spec);
+  if (mixed) subParts.push('알약 카운터 포함');
   title.append(el('div', 'rec-spec', subParts.join(' · ')));
-  card.append(title);
+  head.append(title);
+
+  // v2.8.1: 품목별 합계 카드에서도 원본 기록을 바로 고칠 수 있는 '수정' 버튼
+  const editBtn = el('button', 'rec-edit', '수정');
+  editBtn.type = 'button';
+  editBtn.dataset.action = 'summary-edit';
+  editBtn.dataset.key = g.key;
+  editBtn.setAttribute('aria-label', `${g.drugName} 기록 수정`);
+  head.append(editBtn);
+  card.append(head);
 
   const totals = el('div', 'sum-totals');
-  if (g.kind === 'pill') {
-    totals.append(el('b', '', `총 ${g.pillQty.toLocaleString('ko-KR')}${g.unit}`));
+  const unit = g.unit || '정';
+  if (pillOnly) {
+    totals.append(el('b', '', `총 ${g.pillQty.toLocaleString('ko-KR')}${unit}`));
+  } else if (mixed) {
+    const openAll = g.openQty + g.pillQty;
+    const grand = g.hasTotalQty ? g.totalQty + g.pillQty : null;
+    if (g.bottles === 0) {
+      totals.append(el('b', '', `총 ${openAll.toLocaleString('ko-KR')}${unit}`));
+    } else {
+      const parts = [`총 ${g.bottles.toLocaleString('ko-KR')}통`];
+      if (openAll > 0) parts.push(`개봉 ${openAll.toLocaleString('ko-KR')}${unit}`);
+      let main = parts.join(' + ');
+      if (grand !== null) main += ` · ${grand.toLocaleString('ko-KR')}${unit}`;
+      totals.append(el('b', '', main));
+    }
   } else {
-    const bits = [`총 ${g.bottles}통`];
-    if (g.hasTotalQty) bits.push(`${g.totalQty.toLocaleString('ko-KR')}${g.unit}`);
-    else if (g.openQty > 0) bits.push(`개봉 ${g.openQty.toLocaleString('ko-KR')}${g.unit}`);
+    const bits = [`총 ${g.bottles.toLocaleString('ko-KR')}통`];
+    if (g.hasTotalQty) bits.push(`${g.totalQty.toLocaleString('ko-KR')}${unit}`);
+    else if (g.openQty > 0) bits.push(`개봉 ${g.openQty.toLocaleString('ko-KR')}${unit}`);
     totals.append(el('b', '', bits.join(' · ')));
     if (g.hasTotalQty && g.openQty > 0) {
-      totals.append(el('span', 'sum-sub', `개봉 잔여 ${g.openQty.toLocaleString('ko-KR')}${g.unit} 포함`));
+      totals.append(el('span', 'sum-sub', `개봉 잔여 ${g.openQty.toLocaleString('ko-KR')}${unit} 포함`));
     }
   }
   card.append(totals);
   return card;
+}
+
+// ============================================================
+// v2.8.1 · 재고장 기록 수정 바텀시트
+//  · 개별 기록 카드 '수정' / 품목별 합계 카드 '수정'
+//  · 합계 카드에 원본 기록이 2건 이상이면 어떤 기록을 고칠지 먼저 고름
+//  · 저장: 기존 id 그대로 putRecord() → IndexedDB + 공용 재고장 동기화,
+//          savedAt 갱신 · takenAt(촬영 시각) 원본 보존
+// ============================================================
+const eState = {
+  recordId: null,
+  original: null,
+  draft: null,
+  drug: null,
+  drugDefaultSpec: '',
+  drugChanged: false,
+  searchResults: [],
+  scrollY: 0,
+  mode: null, // 'pick' | 'form'
+  opened: true,
+};
+
+function recordKindLabel(r) {
+  return r.kind === 'pill' ? '알약 카운터' : '약장 재고';
+}
+
+function recordSummaryLine(r) {
+  const unit = recordUnitOf(r);
+  if (r.kind === 'pill') {
+    return `${recordKindLabel(r)} · ${(Number(r.qty) || 0).toLocaleString('ko-KR')}${unit}`;
+  }
+  const bits = [`${Number(r.fullBottles) || 0}통`];
+  if (r.totalQty !== null && r.totalQty !== undefined) bits.push(`${Number(r.totalQty).toLocaleString('ko-KR')}${unit}`);
+  else if ((r.openQty || 0) > 0) bits.push(`개봉 ${Number(r.openQty).toLocaleString('ko-KR')}${unit}`);
+  return `${recordKindLabel(r)} · ${bits.join(' · ')}`;
+}
+
+function findRecordById(id) {
+  return state.records.find((r) => r.id === id) || null;
+}
+
+function openEditPickSheet(group) {
+  const sheet = $('#editSheet');
+  if (!sheet) return;
+  eState.mode = 'pick';
+  eState.recordId = null;
+  eState.original = null;
+  eState.draft = null;
+  eState.drug = null;
+  eState.searchResults = [];
+  eState.scrollY = window.scrollY || window.pageYOffset || 0;
+  $('#editSheetTitle').textContent = '기록 수정';
+  $('#editPickSub').textContent = `「${group.drugName}${group.spec ? ' · ' + group.spec : ''}」 기록이 ${group.records.length}건 있어요. 고칠 기록을 눌러 주세요.`;
+  const list = $('#editPickList');
+  list.textContent = '';
+  const recs = group.records.slice().sort((a, b) => String(b.takenAt || '').localeCompare(String(a.takenAt || '')));
+  recs.forEach((r) => {
+    const li = document.createElement('li');
+    const b = el('button', 'suggest-item edit-pick-item');
+    b.type = 'button';
+    b.dataset.action = 'edit-pick';
+    b.dataset.id = r.id;
+    b.append(el('div', 'suggest-name', recordSummaryLine(r)));
+    b.append(el('div', 'suggest-sub', `촬영 ${fmtTime(r.takenAt)} · 저장 ${fmtTime(r.savedAt)}${r.spec ? ' · ' + r.spec : ''}`));
+    li.append(b);
+    list.append(li);
+  });
+  list.hidden = false;
+  $('#editPickView').hidden = false;
+  $('#editFormView').hidden = true;
+  sheet.hidden = false;
+  requestAnimationFrame(() => { try { list.scrollTop = 0; } catch (_) {} });
+}
+
+function renderEditDrugInfo() {
+  const d = eState.drug || {};
+  $('#editDrugName').textContent = d.name || '(약품명 없음)';
+  $('#editDrugSub').textContent = `${drugCodeText(d.code)} · 규격 ${d.specText || '—'}`;
+}
+
+function setEditOpened(on) {
+  eState.opened = !!on;
+  const a = $('#editOpenedBtn');
+  const b = $('#editSealedBtn');
+  if (a) { a.classList.toggle('is-on', !!on); a.setAttribute('aria-pressed', on ? 'true' : 'false'); }
+  if (b) { b.classList.toggle('is-on', !on); b.setAttribute('aria-pressed', on ? 'false' : 'true'); }
+}
+
+function openEditSheet(recordId) {
+  const sheet = $('#editSheet');
+  if (!sheet) return;
+  const r = findRecordById(recordId);
+  if (!r) { showToast('기록을 찾지 못했어요.'); return; }
+  eState.mode = 'form';
+  eState.recordId = r.id;
+  eState.original = r;
+  eState.draft = { ...r };
+  eState.drug = {
+    code: r.drugCode || '',
+    name: r.drugName || '',
+    specText: r.spec || '',
+    unit: recordUnitOf(r),
+  };
+  eState.drugDefaultSpec = r.spec || '';
+  eState.drugChanged = false;
+  eState.searchResults = [];
+  eState.scrollY = window.scrollY || window.pageYOffset || 0;
+
+  const isPill = r.kind === 'pill';
+  $('#editSheetTitle').textContent = `${recordKindLabel(r)} 수정`;
+  $('#editFormSub').textContent = `촬영 ${fmtTime(r.takenAt)} · 저장 ${fmtTime(r.savedAt)}`;
+  $('#editDrugSearchWrap').hidden = true;
+  $('#editDrugSearch').value = '';
+  $('#editDrugList').hidden = true;
+  $('#editDrugList').textContent = '';
+
+  $('#editQtyLabel').textContent = isPill ? '알약 수량' : '완통';
+  $('#editQtyUnit').textContent = isPill ? eState.drug.unit : '통';
+  const qtyInput = $('#editQtyInput');
+  qtyInput.min = '0';
+  qtyInput.max = '9999';
+  qtyInput.value = String(isPill ? (Number(r.qty) || 0) : (Number(r.fullBottles) || 0));
+
+  // ± 버튼: 약장 = +1/+5/+10/−1/초기화 · 알약 카운터 = +1/+5/+10/−1
+  const stepBox = $('#editStepBtns');
+  stepBox.textContent = '';
+  const steps = [['+1', 1, ''], ['+5', 5, ''], ['+10', 10, ''], ['−1', -1, 'minus']];
+  if (!isPill) steps.push(['초기화', null, 'reset']);
+  for (const [label, delta, cls] of steps) {
+    const b = el('button', 'qty-btn edit-step-btn' + (cls ? ' ' + cls : ''), label);
+    b.type = 'button';
+    b.dataset.action = 'edit-step';
+    if (delta === null) b.dataset.reset = '1';
+    else b.dataset.delta = String(delta);
+    stepBox.append(b);
+  }
+  stepBox.classList.toggle('cols-4', isPill);
+
+  $('#editOpenField').hidden = isPill;
+  $('#editOpenedField').hidden = !isPill;
+  if (isPill) {
+    setEditOpened(r.opened !== false);
+  } else {
+    $('#editOpenInput').value = String(Number(r.openQty) || 0);
+    $('#editOpenUnit').textContent = eState.drug.unit;
+  }
+  $('#editSpecInput').value = r.spec || '';
+  renderEditDrugInfo();
+  $('#editPickView').hidden = true;
+  $('#editFormView').hidden = false;
+  sheet.hidden = false;
+}
+
+function closeEditSheet(restoreScroll = true) {
+  const sheet = $('#editSheet');
+  const y = eState.scrollY;
+  if (sheet) sheet.hidden = true;
+  eState.mode = null;
+  eState.recordId = null;
+  eState.original = null;
+  eState.draft = null;
+  eState.drug = null;
+  eState.searchResults = [];
+  if (restoreScroll && typeof y === 'number' && Math.abs((window.scrollY || 0) - y) > 0) {
+    window.scrollTo({ top: y, behavior: 'auto' });
+  }
+}
+
+function onEditStep(btn) {
+  const input = $('#editQtyInput');
+  if (!input) return;
+  let cur = parseInt(String(input.value || '0').replace(/[^\d]/g, ''), 10);
+  if (!Number.isFinite(cur)) cur = 0;
+  let next;
+  if (btn.dataset.reset) next = 0;
+  else next = cur + (Number(btn.dataset.delta) || 0);
+  next = Math.max(0, Math.min(9999, next));
+  input.value = String(next);
+}
+
+function renderEditDrugResults(q) {
+  const list = $('#editDrugList');
+  if (!list) return;
+  const query = String(q || '').trim();
+  list.textContent = '';
+  if (!query) {
+    eState.searchResults = [];
+    list.append(el('li', 'sheet-hint', '약품명이나 보험코드를 입력하면 가나다순으로 보여 드려요.'));
+    list.hidden = false;
+    return;
+  }
+  if (!isLoadedDrugs()) {
+    eState.searchResults = [];
+    list.append(el('li', 'suggest-empty', '약품 목록을 불러오는 중…'));
+    list.hidden = false;
+    return;
+  }
+  eState.searchResults = searchDrugsByName(query, 60);
+  if (!eState.searchResults.length) {
+    list.append(el('li', 'suggest-empty', '검색 결과가 없어요. 다른 이름이나 보험코드로 찾아보세요.'));
+    list.hidden = false;
+    return;
+  }
+  eState.searchResults.forEach((d, i) => {
+    const li = document.createElement('li');
+    li.setAttribute('role', 'option');
+    const btn = el('button', 'suggest-item');
+    btn.type = 'button';
+    btn.dataset.idx = String(i);
+    btn.dataset.action = 'edit-drug-pick';
+    btn.append(el('div', 'suggest-name', d.name));
+    btn.append(el('div', 'suggest-sub', `${drugCodeText(d.code)} · 규격 ${d.specText || '—'}`));
+    li.append(btn);
+    list.append(li);
+  });
+  list.hidden = false;
+}
+
+function applyEditDrugPick(d) {
+  if (!d || !eState.draft) return;
+  const specInput = $('#editSpecInput');
+  const rawSpec = String(specInput.value || '').trim();
+  const nextSpec = String(d.specText || d.spec || '').trim();
+  const nextUnit = String(d.unit || '정');
+  const prevDefault = String(eState.drugDefaultSpec || '').trim();
+  // 규격이 비어 있거나 이전 약품 기본 규격 그대로(숫자만 포함)면 새 약품 기본 규격으로
+  if (nextSpec && (!rawSpec || rawSpec === prevDefault || /^\d[\d,]*$/.test(rawSpec))) {
+    specInput.value = nextSpec;
+  } else if (rawSpec && SIMPLE_UNITS.includes(nextUnit)) {
+    const m = rawSpec.match(/^(\d[\d,]*)\s*(정|캡슐|포)$/);
+    if (m && m[2] !== nextUnit) specInput.value = `${m[1]}${nextUnit}`;
+  }
+  specInput.value = normalizeSpecInput(specInput.value, nextUnit);
+  eState.drug = { code: d.code || '', name: d.name || '', specText: nextSpec, unit: nextUnit };
+  eState.drugChanged = true;
+  eState.drugDefaultSpec = nextSpec;
+  if (eState.draft.kind === 'pill') {
+    $('#editQtyUnit').textContent = nextUnit;
+  } else {
+    $('#editOpenUnit').textContent = nextUnit;
+  }
+  $('#editDrugSearchWrap').hidden = true;
+  $('#editDrugSearch').value = '';
+  $('#editDrugList').hidden = true;
+  $('#editDrugList').textContent = '';
+  eState.searchResults = [];
+  renderEditDrugInfo();
+  showToast(`${d.name}(으)로 바꿨어요`, 1800);
+}
+
+async function saveEditSheet() {
+  const r = eState.original;
+  if (!r) return;
+  const isPill = r.kind === 'pill';
+  const qtyDigits = String($('#editQtyInput').value || '').replace(/[^\d]/g, '');
+  const qtyNum = qtyDigits ? parseInt(qtyDigits, 10) : 0;
+  if (isPill && (!Number.isFinite(qtyNum) || qtyNum < 1)) {
+    showToast('알약 수량을 1 이상 넣어 주세요.');
+    $('#editQtyInput').focus();
+    return;
+  }
+  if (!isPill && (!Number.isFinite(qtyNum) || qtyNum < 0)) {
+    showToast('완통 수를 0 이상 넣어 주세요.');
+    $('#editQtyInput').focus();
+    return;
+  }
+  const unit = (eState.drug && eState.drug.unit) || recordUnitOf(r) || '정';
+  const spec = normalizeSpecInput($('#editSpecInput').value, unit);
+  const nowIso = new Date().toISOString();
+  const updated = {
+    ...r,
+    drugCode: (eState.drug && eState.drug.code) || '',
+    drugName: (eState.drug && eState.drug.name) || r.drugName || '',
+    spec,
+    unit,
+    savedAt: nowIso,
+  };
+  if (isPill) {
+    updated.qty = qtyNum;
+    updated.opened = eState.opened !== false;
+  } else {
+    const bottles = Math.max(0, Math.min(999, qtyNum));
+    const openDigits = String($('#editOpenInput').value || '').replace(/[^\d]/g, '');
+    const openQty = openDigits ? parseInt(openDigits, 10) : 0;
+    const pack = parsePack(spec);
+    updated.fullBottles = bottles;
+    updated.width = bottles;
+    updated.depth = 1;
+    updated.height = 1;
+    updated.empty = 0;
+    updated.openQty = Number.isFinite(openQty) ? openQty : 0;
+    updated.packSize = pack;
+    updated.totalQty = pack ? bottles * pack + (updated.openQty || 0) : null;
+  }
+  const saveBtn = $('#editSaveBtn');
+  saveBtn.disabled = true;
+  try {
+    await putRecord(updated);
+  } catch (e) {
+    console.error(e);
+    saveBtn.disabled = false;
+    showToast('수정을 저장하지 못했어요. 다시 시도해 주세요.');
+    return;
+  }
+  saveBtn.disabled = false;
+  const y = eState.scrollY;
+  closeEditSheet(false);
+  await refreshRecords();
+  if (typeof y === 'number') window.scrollTo({ top: y, behavior: 'auto' });
+  showToast('수정됐어요');
+}
+
+async function deleteEditRecord() {
+  const r = eState.original;
+  if (!r) return;
+  if (!confirm('이 기록을 지울까요? 되돌릴 수 없어요.')) return;
+  await deleteRecord(r.id);
+  closeEditSheet(false);
+  await refreshRecords();
+  showToast('기록을 지웠어요');
 }
 
 function renderRecords() {
@@ -3024,6 +3433,8 @@ function bindEvents() {
   // ---- 알약 카운터 ----
   $('#pillCameraBtn').addEventListener('click', () => pickFile($('#pillInput'), true));
   $('#pillGalleryBtn').addEventListener('click', () => pickFile($('#pillInput'), false));
+  // v2.8.1: 결과 화면 [다시 찍기] — 폰 카메라 바로 열기(capture="environment")
+  $('#pillRetakeBtn').addEventListener('click', () => pickFile($('#pillInput'), true));
   $('#pillChangeBtn').addEventListener('click', () => pickFile($('#pillInput'), false));
   $('#pillInput').addEventListener('change', (ev) => {
     const f = ev.target.files && ev.target.files[0];
@@ -3092,11 +3503,13 @@ function bindEvents() {
   });
   const voiceSheet = $('#voiceSheet');
   const barcodeSheet = $('#barcodeSheet');
+  const editSheet = $('#editSheet');
   document.addEventListener('keydown', (ev) => {
     if (ev.key !== 'Escape') return;
     if (replaceSheet && !replaceSheet.hidden) closeReplaceSheet();
     if (barcodeSheet && !barcodeSheet.hidden) closeBarcodeSheet();
     if (voiceSheet && !voiceSheet.hidden) closeVoiceSheet();
+    if (editSheet && !editSheet.hidden) closeEditSheet();
   });
   $('#shelfItems').addEventListener('click', onShelfItemsClick);
   $('#shelfItems').addEventListener('input', onShelfItemsInput);
@@ -3156,6 +3569,22 @@ function bindEvents() {
     renderRecords();
   });
   $('#recordList').addEventListener('click', async (ev) => {
+    // v2.8.1: 개별 기록 카드 '수정' → 그 기록 바로 수정
+    const editBtn = ev.target.closest('[data-action="rec-edit"]');
+    if (editBtn) {
+      openEditSheet(editBtn.dataset.id);
+      return;
+    }
+    // v2.8.1: 품목별 합계 카드 '수정' → 원본 1건이면 바로, 2건 이상이면 고르는 목록
+    const sumEdit = ev.target.closest('[data-action="summary-edit"]');
+    if (sumEdit) {
+      const key = sumEdit.dataset.key;
+      const g = buildSummaryGroups(state.records).find((x) => x.key === key);
+      if (!g) { showToast('기록을 찾지 못했어요.'); return; }
+      if (g.records.length === 1) openEditSheet(g.records[0].id);
+      else openEditPickSheet(g);
+      return;
+    }
     const del = ev.target.closest('[data-action="rec-del"]');
     if (!del) return;
     const id = del.dataset.id;
@@ -3166,6 +3595,58 @@ function bindEvents() {
   });
   $('#exportCsvBtn').addEventListener('click', exportCsv);
   $('#exportJsonBtn').addEventListener('click', exportJson);
+
+  // ---- v2.8.1 재고 기록 수정 바텀시트 ----
+  if (editSheet) {
+    editSheet.addEventListener('click', (ev) => {
+      if (ev.target === editSheet) { closeEditSheet(); return; }
+      const pick = ev.target.closest('[data-action="edit-pick"]');
+      if (pick) { openEditSheet(pick.dataset.id); return; }
+      const step = ev.target.closest('[data-action="edit-step"]');
+      if (step) { onEditStep(step); return; }
+      const drugPick = ev.target.closest('[data-action="edit-drug-pick"]');
+      if (drugPick) {
+        const d = eState.searchResults[Number(drugPick.dataset.idx)];
+        if (d) applyEditDrugPick(d);
+      }
+    });
+  }
+  $('#editSheetClose').addEventListener('click', () => closeEditSheet());
+  $('#editSaveBtn').addEventListener('click', saveEditSheet);
+  $('#editDeleteBtn').addEventListener('click', deleteEditRecord);
+  $('#editDrugChangeBtn').addEventListener('click', () => {
+    const wrap = $('#editDrugSearchWrap');
+    wrap.hidden = !wrap.hidden;
+    if (!wrap.hidden) {
+      renderEditDrugResults('');
+      const search = $('#editDrugSearch');
+      try { search.focus({ preventScroll: true }); } catch (_) { search.focus(); }
+      if (!isLoadedDrugs()) {
+        ensureDrugsLoaded().then(() => { if (!wrap.hidden) renderEditDrugResults(search.value); });
+      }
+    }
+  });
+  $('#editDrugSearch').addEventListener('input', (ev) => renderEditDrugResults(ev.target.value));
+  $('#editDrugSearch').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      if (eState.searchResults.length) applyEditDrugPick(eState.searchResults[0]);
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      $('#editDrugSearchWrap').hidden = true;
+    }
+  });
+  $('#editOpenedBtn').addEventListener('click', () => setEditOpened(true));
+  $('#editSealedBtn').addEventListener('click', () => setEditOpened(false));
+  $('#editQtyInput').addEventListener('input', (ev) => {
+    const digits = String(ev.target.value || '').replace(/[^\d]/g, '').slice(0, 4);
+    if (digits !== ev.target.value) ev.target.value = digits;
+  });
+  $('#editOpenInput').addEventListener('input', (ev) => {
+    const digits = String(ev.target.value || '').replace(/[^\d]/g, '').slice(0, 6);
+    if (digits !== ev.target.value) ev.target.value = digits;
+  });
 
   // ---- 공용 연결 ----
   $('#syncCodeBtn').addEventListener('click', onConnectClick);
@@ -3252,6 +3733,7 @@ async function init() {
     barcodeStats,
     parseBarcode,
     parseVoiceText,
+    toKoreanAbbrev,
     drugCount,
     stockedCount,
     normSpecKey,
@@ -3286,6 +3768,14 @@ async function init() {
     scanBarcodeFromPhoto,
     onBarcodePhotoPicked,
     cropCenterCanvas,
+    // v2.8.1 합산 통합 · 기존 기록 수정
+    refreshRecords,
+    openEditSheet,
+    closeEditSheet,
+    summaryKeyOf,
+    buildSummaryGroups,
+    recordUnitOf,
+    editState: eState,
   };
 }
 
