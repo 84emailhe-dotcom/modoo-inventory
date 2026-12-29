@@ -644,8 +644,6 @@ function updateItemComputed(id) {
   const openInput = card.querySelector('.open-input');
   if (document.activeElement !== openInput) openInput.value = String(it.openQty || 0);
 
-  card.querySelector('[data-action="zero-ok"]').classList.toggle('is-ok', it.zeroState === 'ok');
-  card.querySelector('[data-action="zero-hold"]').classList.toggle('is-hold', it.zeroState === 'hold');
   card.querySelector('.open-unit').textContent = c.unit;
   card.querySelector('[data-action="qty-sub"]').disabled = (it.w || 0) <= 0;
   card.querySelector('[data-action="qty-reset"]').disabled = (it.w || 0) <= 0;
@@ -807,32 +805,8 @@ function buildShelfItemCard(it) {
   openRow.append(openLabel, openWrap);
   card.append(openRow);
 
-  // 부가 입력(ATC 카세트 리필 메모)은 접어서 숨김 — 규격은 위 카드에 바로 노출
-  const extra = document.createElement('details');
-  extra.className = 'item-extra';
-  const summary = el('summary', '', '＋ ATC 카세트 리필 메모 (선택)');
-  extra.append(summary);
-  const extraBody = el('div', 'item-extra-body');
-
-  const zeroRow = el('div', 'zero-row');
-  zeroRow.append(el('div', 'zero-label', 'ATC 카세트 리필 메모'));
-  const zeroBtns = el('div', 'zero-btns');
-  const okBtn = el('button', 'zero-btn', '비어서 리필 · 영점 OK');
-  okBtn.type = 'button';
-  okBtn.dataset.action = 'zero-ok';
-  okBtn.dataset.id = String(it.id);
-  okBtn.setAttribute('aria-pressed', 'false');
-  const holdBtn = el('button', 'zero-btn', '조제 중 리필 · 영점 보류');
-  holdBtn.type = 'button';
-  holdBtn.dataset.action = 'zero-hold';
-  holdBtn.dataset.id = String(it.id);
-  holdBtn.setAttribute('aria-pressed', 'false');
-  zeroBtns.append(okBtn, holdBtn);
-  zeroRow.append(zeroBtns);
-  extraBody.append(zeroRow);
-
-  extra.append(extraBody);
-  card.append(extra);
+  // v2.8.2: ATC 카세트 리필 메모(영점 OK/보류) UI 제거 — 카세트 안 약도 직접 꺼내 세기로 함
+  //         (기존 저장 레코드의 zeroState 값은 그대로 보존)
 
   return card;
 }
@@ -2609,12 +2583,10 @@ async function refreshRecords() {
   const nAll = all.length;
   const nPill = all.filter((r) => r.kind === 'pill').length;
   const nShelf = all.filter((r) => r.kind === 'shelf').length;
-  const nHold = all.filter((r) => r.zeroState === 'hold').length;
   $('#recordCountBadge').textContent = String(nAll);
   $('#filterCountAll').textContent = String(nAll);
   $('#filterCountPill').textContent = String(nPill);
   $('#filterCountShelf').textContent = String(nShelf);
-  $('#filterCountHold').textContent = String(nHold);
   renderRecords();
 }
 
@@ -2622,7 +2594,6 @@ function filteredRecords() {
   const f = state.filter;
   if (f === 'pill') return state.records.filter((r) => r.kind === 'pill');
   if (f === 'shelf') return state.records.filter((r) => r.kind === 'shelf');
-  if (f === 'hold') return state.records.filter((r) => r.zeroState === 'hold');
   return state.records;
 }
 
@@ -2684,8 +2655,7 @@ function buildRecordCard(r) {
     dimStat.append(document.createTextNode(`${r.width} × ${r.depth} × ${r.height}`));
     stats.append(dimStat);
     if (r.empty > 0) stats.append(statBox('빈자리', r.empty, '개', false));
-    if (r.zeroState === 'ok') stats.append(el('span', 'rec-badge ok', '비어서 리필 · 영점 OK'));
-    else if (r.zeroState === 'hold') stats.append(el('span', 'rec-badge hold', '조제 중 리필 · 영점 보류'));
+    // v2.8.2: 영점 배지 UI 제거 (기존 레코드의 zeroState 필드는 CSV 내보내기에는 그대로 유지)
   }
   card.append(stats);
 

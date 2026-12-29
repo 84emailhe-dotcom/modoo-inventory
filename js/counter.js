@@ -1,7 +1,10 @@
 // ============================================================
 // 모두의 재고장 — 알약 카운터 (100% 브라우저 Canvas, 서버·API 비용 0)
 //  · 유색 정제(노란 장방형 등): 색(채도) 분리 + 덩어리 면적/클러스터 분할
-//  · 흰 원형 정제: 기울기 방향 원형 허프(Hough) 투표 + 링 검증
+//  · 흰색·저채도 정제(원형·타원형/장방형·분할선):
+//      v2.8.2 — 밝기 전경 덩어리(로컬 배경 평탄화 + 클로징) + 거리변환 코어로 1알=1점
+//      · 타원형+분할선 알약을 양끝 원 2개로 중복 카운트하던 문제 수정
+//      · 상자 벽·그림자 띠(긴 코어)는 허프(Hough)로 검증된 점만 사용 (벽에 붙은 알약 보존)
 // 결과 점(dots)은 원본 사진 픽셀 좌표로 돌려줍니다.
 // ============================================================
 
@@ -325,8 +328,8 @@ function detectColored(chroma, rw, rh) {
   return { used: true, dots, singleArea: single, thr: t, mask };
 }
 
-// ---------- 3) 흰 원형 알약 감지 (기울기 방향 원형 허프 투표) ----------
-function detectWhite(gray, rw, rh, chroma, colorInfo) {
+// ---------- 3a) 흰 알약 허프(Hough) 투표 — 원형 정제용 + 벽에 붙은 알약 검증용 ----------
+function detectWhiteHough(gray, rw, rh, chroma, colorInfo) {
   const n = rw * rh;
   // 배경 조명(저주파) 추정: 적분 영상 박스 블러
   const integral = new Float64Array((rw + 1) * (rh + 1));
@@ -514,6 +517,270 @@ function detectWhite(gray, rw, rh, chroma, colorInfo) {
   return dots;
 }
 
+// ============================================================
+// 3b) 흰색·저채도 정제 (v2.8.2) — 원형·타원형/장방형·분할선 모두 1알 = 1점
+//   · 로컬 배경 평탄화 → 밝기 전경 마스크 → 클로징(분할선 메움)
+//   · 거리변환(dist) 코어: 한 알(타원이든 원이든)의 내부 골격은 연결 요소 1개
+//   · 덩어리 면적 ÷ 낱알 면적 로 붙은 알약을 나누고, 벽/그림자 띠(긴 코어)는 허프 검증점만 유지
+// ============================================================
+function diskOffsets(r) {
+  const o = [];
+  for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) {
+    if (dx * dx + dy * dy <= r * r + 1) o.push([dx, dy]);
+  }
+  return o;
+}
+
+// Chamfer 3-4 거리변환 (전경 픽셀→배경까지의 근사 유클리드 거리, 픽셀 단위)
+function chamferDistance(mask, w, h) {
+  const INF = 1e9;
+  const n = w * h;
+  const d = new Float32Array(n);
+  for (let i = 0; i < n; i++) d[i] = mask[i] ? INF : 0;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (!mask[i]) continue;
+      let v = d[i];
+      if (x > 0) v = Math.min(v, d[i - 1] + 3);
+      if (y > 0) {
+        v = Math.min(v, d[i - w] + 3);
+        if (x > 0) v = Math.min(v, d[i - w - 1] + 4);
+        if (x < w - 1) v = Math.min(v, d[i - w + 1] + 4);
+      }
+      d[i] = v;
+    }
+  }
+  for (let y = h - 1; y >= 0; y--) {
+    for (let x = w - 1; x >= 0; x--) {
+      const i = y * w + x;
+      if (!mask[i]) continue;
+      let v = d[i];
+      if (x < w - 1) v = Math.min(v, d[i + 1] + 3);
+      if (y < h - 1) {
+        v = Math.min(v, d[i + w] + 3);
+        if (x < w - 1) v = Math.min(v, d[i + w + 1] + 4);
+        if (x > 0) v = Math.min(v, d[i + w - 1] + 4);
+      }
+      d[i] = v;
+    }
+  }
+  for (let i = 0; i < n; i++) d[i] = d[i] >= INF ? 0 : d[i] / 3;
+  return d;
+}
+
+// 라벨맵 + 컴포넌트 목록 (connectedComponents 와 같은 8-연결, 픽셀 목록 포함)
+function labelComponents(mask, w, h, minArea) {
+  const n = w * h;
+  const labels = new Int32Array(n);
+  const stack = new Int32Array(n);
+  const comps = [];
+  let nextId = 1;
+  for (let start = 0; start < n; start++) {
+    if (!mask[start] || labels[start]) continue;
+    const id = nextId++;
+    let sp = 0;
+    stack[sp++] = start;
+    labels[start] = id;
+    const pix = [];
+    let minX = w, maxX = 0, minY = h, maxY = 0, sumX = 0, sumY = 0;
+    while (sp > 0) {
+      const p = stack[--sp];
+      pix.push(p);
+      const x = p % w, y = (p / w) | 0;
+      sumX += x; sumY += y;
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= h) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          if (!dx && !dy) continue;
+          const nx = x + dx;
+          if (nx < 0 || nx >= w) continue;
+          const q = ny * w + nx;
+          if (mask[q] && !labels[q]) { labels[q] = id; stack[sp++] = q; }
+        }
+      }
+    }
+    const area = pix.length;
+    if (area >= minArea) {
+      comps.push({
+        id, area, pix,
+        cx: sumX / area, cy: sumY / area,
+        minX, maxX, minY, maxY,
+        bw: maxX - minX + 1, bh: maxY - minY + 1,
+      });
+    }
+  }
+  return { labels, comps, nextId };
+}
+
+function medianOf(arr) {
+  if (!arr.length) return 0;
+  const s = arr.slice().sort((a, b) => a - b);
+  return s[s.length >> 1];
+}
+
+/**
+ * 흰색·저채도 정제 감지 (v2.8.2)
+ * @returns Array<{x,y,r,kind}> ROI 좌표
+ */
+function detectWhiteBlobs(gray, rw, rh, chroma, colorInfo, houghDots) {
+  const n = rw * rh;
+  // 유색 알약이 감지된 사진은 기존 흰색-허프 결과(유색 영역 제외됨)를 그대로 사용 → 유색 경로 회귀 0
+  if (colorInfo && colorInfo.used && colorInfo.dots.length) {
+    detectWhiteBlobs.dbg = { mode2: 'color-fallback' };
+    return houghDots.slice();
+  }
+  // 1) 조명 평탄화: 적분 영상 박스 블러로 로컬 배경 추정
+  const integral = new Float64Array((rw + 1) * (rh + 1));
+  for (let y = 0; y < rh; y++) {
+    let rowSum = 0;
+    for (let x = 0; x < rw; x++) {
+      rowSum += gray[y * rw + x];
+      integral[(y + 1) * (rw + 1) + (x + 1)] = integral[y * (rw + 1) + (x + 1)] + rowSum;
+    }
+  }
+  const R = Math.max(8, Math.round(rw * 0.06));
+  const norm = new Float32Array(n);
+  for (let y = 0; y < rh; y++) {
+    const y0 = Math.max(0, y - R), y1 = Math.min(rh - 1, y + R);
+    for (let x = 0; x < rw; x++) {
+      const x0 = Math.max(0, x - R), x1 = Math.min(rw - 1, x + R);
+      const s = integral[(y1 + 1) * (rw + 1) + (x1 + 1)] - integral[y0 * (rw + 1) + (x1 + 1)]
+        - integral[(y1 + 1) * (rw + 1) + x0] + integral[y0 * (rw + 1) + x0];
+      const bg = s / ((x1 - x0 + 1) * (y1 - y0 + 1));
+      norm[y * rw + x] = clamp(gray[y * rw + x] - bg + 128, 0, 255);
+    }
+  }
+  // 3x3 이항 블러 [1,2,1]/4
+  const tmp = new Float32Array(n), bl = new Float32Array(n);
+  for (let y = 0; y < rh; y++) {
+    for (let x = 0; x < rw; x++) {
+      const i = y * rw + x;
+      const l = norm[x > 0 ? i - 1 : i], r = norm[x < rw - 1 ? i + 1 : i];
+      tmp[i] = (l + 2 * norm[i] + r) * 0.25;
+    }
+  }
+  for (let y = 0; y < rh; y++) {
+    for (let x = 0; x < rw; x++) {
+      const i = y * rw + x;
+      const u = tmp[y > 0 ? i - rw : i], d = tmp[y < rh - 1 ? i + rw : i];
+      bl[i] = (u + 2 * tmp[i] + d) * 0.25;
+    }
+  }
+
+  // 2) 밝기 전경 마스크 (배경보다 확실히 밝은 픽셀)
+  //    유색 알약이 감지된 경우 그 색은 흰 알약 후보에서 제외
+  const DELTA = 12;
+  const colorT = colorInfo && colorInfo.used ? colorInfo.thr * 0.75 : 1e9;
+  let mask = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    if (bl[i] > 128 + DELTA && chroma[i] < colorT) mask[i] = 1;
+  }
+  // 클로징(분할선·각인 홈 메움) → 노이즈 제거(열기)
+  const kc = Math.max(2, Math.round(rw * 0.005));
+  const disk = diskOffsets(kc);
+  mask = morph(mask, rw, rh, disk, 'dilate');
+  mask = morph(mask, rw, rh, disk, 'erode');
+  mask = morph(mask, rw, rh, CROSS3, 'erode');
+  mask = morph(mask, rw, rh, CROSS3, 'dilate');
+
+  const { labels, comps: all, nextId } = labelComponents(mask, rw, rh, 12);
+  const touches = (c) => c.minX <= 1 || c.minY <= 1 || c.maxX >= rw - 2 || c.maxY >= rh - 2;
+  const cand = all.filter((c) => !touches(c) && c.area >= 30);
+  const dbg = detectWhiteBlobs.dbg = { mode2: 'fallback' };
+  if (cand.length < 3) return houghDots.slice();
+
+  // 3) 낱알 면적 S · 길이 · 종횡비 추정 (하위 35% 면적 → 단일 알약들의 중앙값)
+  const areasSorted = cand.map((c) => c.area).sort((a, b) => a - b);
+  const S0 = areasSorted[Math.min(areasSorted.length - 1, Math.floor(areasSorted.length * 0.35))];
+  const singles = cand.filter((c) => c.area >= 0.55 * S0 && c.area <= 1.6 * S0);
+  const S = singles.length >= 3 ? medianOf(singles.map((c) => c.area)) : S0;
+  const pillLen = singles.length >= 3 ? medianOf(singles.map((c) => Math.max(c.bw, c.bh))) : Math.sqrt(S) * 1.6;
+  const pillAspect = singles.length >= 3
+    ? medianOf(singles.map((c) => Math.max(c.bw, c.bh) / Math.max(1, Math.min(c.bw, c.bh))))
+    : 1;
+  dbg.pillAspect = pillAspect; dbg.S = S; dbg.pillLen = pillLen;
+
+  // 원형 정제 트레이(종횡비 ≈ 1)는 기존 허프(Hough) 결과를 그대로 사용 (v2.8.1과 동일 · 회귀 0)
+  if (pillAspect < 1.28) {
+    dbg.mode2 = 'round-hough';
+    return houghDots.slice();
+  }
+  dbg.mode2 = 'oblong-blob';
+
+  // 4) 거리변환 코어
+  const dist = chamferDistance(mask, rw, rh);
+  const maxD = new Float32Array(nextId);
+  for (let i = 0; i < n; i++) {
+    if (!mask[i]) continue;
+    const id = labels[i];
+    if (dist[i] > maxD[id]) maxD[id] = dist[i];
+  }
+  const smallR = cand.filter((c) => c.area < 2.5 * S && maxD[c.id] > 0).map((c) => maxD[c.id]);
+  if (smallR.length < 3) return houghDots.slice();
+  const rEst = medianOf(smallR);
+
+  const coreMask = new Uint8Array(n);
+  const coreT = 0.7 * rEst;
+  for (let i = 0; i < n; i++) coreMask[i] = (mask[i] && dist[i] > coreT) ? 1 : 0;
+  const { comps: cores } = labelComponents(coreMask, rw, rh, 3);
+  const coresByComp = new Map();
+  for (const core of cores) {
+    const cid = labels[core.pix[0]];
+    let arr = coresByComp.get(cid);
+    if (!arr) { arr = []; coresByComp.set(cid, arr); }
+    arr.push(core);
+  }
+  const houghByComp = new Map();
+  for (const d of houghDots) {
+    const px = clamp(Math.round(d.x), 0, rw - 1), py = clamp(Math.round(d.y), 0, rh - 1);
+    const cid = labels[py * rw + px];
+    if (!cid) continue;
+    let arr = houghByComp.get(cid);
+    if (!arr) { arr = []; houghByComp.set(cid, arr); }
+    arr.push(d);
+  }
+
+  // 5) 덩어리별 점 배치
+  const dots = [];
+  const baseR = Math.sqrt(S / Math.PI);
+  for (const c of all) {
+    if (c.area < 12) continue;
+    const coresIn = coresByComp.get(c.id) || [];
+    let maxCoreDim = 0;
+    for (const cc of coresIn) maxCoreDim = Math.max(maxCoreDim, cc.bw, cc.bh);
+    const maxDim = Math.max(c.bw, c.bh), minDim = Math.max(1, Math.min(c.bw, c.bh));
+    const aspect = maxDim / minDim;
+    const fillRatio = c.area / (c.bw * c.bh);
+    // 상자 벽·그림자 띠(긴 코어 / 길고 얇은 띠 / 코어 없는 조각) → 허프로 검증된 점만 유지
+    const wallLike = touches(c)
+      || maxCoreDim > pillLen * 3.2
+      || (aspect >= 3.5 && fillRatio <= 0.55)
+      || (maxCoreDim < pillLen * 0.45 && (houghByComp.get(c.id) || []).length === 0);
+    if (wallLike) {
+      for (const d of (houghByComp.get(c.id) || [])) dots.push(d);
+      continue;
+    }
+    if (c.area < S * 0.35) continue;
+    const k = Math.max(1, Math.round(c.area / S));
+    if (k === 1) {
+      dots.push({ x: c.cx, y: c.cy, r: baseR, kind: 'white' });
+    } else if (coresIn.length === k) {
+      for (const cc of coresIn) dots.push({ x: cc.cx, y: cc.cy, r: baseR, kind: 'white' });
+    } else if (coresIn.length > k) {
+      coresIn.sort((a, b) => b.area - a.area);
+      for (let j = 0; j < k; j++) dots.push({ x: coresIn[j].cx, y: coresIn[j].cy, r: baseR, kind: 'white' });
+    } else {
+      const centers = kmeansSplit(c.pix, k, rw);
+      for (const [px, py] of centers) dots.push({ x: px, y: py, r: baseR, kind: 'white' });
+    }
+  }
+  return dots;
+}
+
 // ---------- 공개 API ----------
 /**
  * @param {HTMLImageElement|HTMLCanvasElement|ImageBitmap} image
@@ -546,7 +813,8 @@ export function analyzePills(image, opts = {}) {
   }
 
   const colorInfo = detectColored(chroma, rw, rh);
-  const whiteDots = detectWhite(gray, rw, rh, chroma, colorInfo);
+  const houghDots = detectWhiteHough(gray, rw, rh, chroma, colorInfo);
+  const whiteDots = detectWhiteBlobs(gray, rw, rh, chroma, colorInfo, houghDots);
 
   const inv = origW / wW;
   const toOrig = (d) => ({ x: (rx + d.x) * inv, y: (ry + d.y) * inv, r: d.r * inv, kind: d.kind });
@@ -560,6 +828,7 @@ export function analyzePills(image, opts = {}) {
     workH: wH,
     mode: colorInfo.used ? (whiteDots.length ? 'mixed' : 'color') : 'white',
     roi: { x: rx * inv, y: ry * inv, w: rw * inv, h: rh * inv, found: roiW.found },
+    dbg: opts.debug ? detectWhiteBlobs.dbg : undefined,
     ms,
   };
 }
