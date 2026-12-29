@@ -226,3 +226,152 @@ export function matchDrugFromAI(item) {
   if (second.best && second.bestScore >= 50) return second.best;
   return null;
 }
+
+// ============================================================
+// v2.7 — 바코드(GS1-128 · 2D · EAN-13) · 말로 부르기 매칭
+//  · 표준코드(GTIN)는 우리 사입 2,311품목 중 571품목만 'gtin:880…' 으로 보유
+//  · 나머지 사입 품목과 전국 마스터 21,551품목은 보험코드(9자리)만 보유
+// ============================================================
+let gtinIndex = null;
+let insuranceIndex = null;
+
+function buildCodeIndexes() {
+  if (gtinIndex) return;
+  gtinIndex = new Map();
+  insuranceIndex = new Map();
+  const addList = (list) => {
+    if (!list) return;
+    for (const d of list) {
+      const c = String(d.code || '').trim();
+      if (!c) continue;
+      if (c.toLowerCase().startsWith('gtin:')) {
+        const g = c.slice(5).replace(/\D/g, '');
+        if (g && !gtinIndex.has(g)) gtinIndex.set(g, d);
+      } else if (/^\d{9}$/.test(c)) {
+        if (!insuranceIndex.has(c)) insuranceIndex.set(c, d);
+      }
+    }
+  };
+  addList(pharmacyDrugs);
+  addList(nationwideDrugs);
+}
+
+/** 표준코드(GTIN) 보유 수 · 보험코드 보유 수 (매칭 범위 보고용) */
+export function barcodeStats() {
+  if (!drugs) return { gtin: 0, insurance: 0, pharmacyTotal: 0, pharmacyGtin: 0 };
+  buildCodeIndexes();
+  let pharmacyGtin = 0;
+  for (const d of pharmacyDrugs) {
+    if (String(d.code || '').toLowerCase().startsWith('gtin:')) pharmacyGtin++;
+  }
+  return {
+    gtin: gtinIndex.size,
+    insurance: insuranceIndex.size,
+    pharmacyTotal: pharmacyDrugs ? pharmacyDrugs.length : 0,
+    pharmacyGtin,
+  };
+}
+
+/**
+ * 바코드 파싱 결과(또는 숫자 문자열)를 약품 목록에서 정확 매칭
+ *  · EAN-13 표준코드(880…) ↔ 'gtin:880…'
+ *  · GS1-128 / 2D 의 (01)GTIN-14 → 선행 0을 떼어 EAN-13 으로
+ *  · 12자리 UPC-A → 앞에 0을 붙인 EAN-13
+ *  · 9자리 숫자는 보험코드로도 조회 (수동 입력)
+ * @param {{digits?:string, code?:string, gtin13?:string|null}|string|number} input
+ */
+export function findDrugByBarcode(input) {
+  if (!drugs || input == null) return null;
+  buildCodeIndexes();
+  const parsed = (typeof input === 'object') ? input : { digits: String(input) };
+  const raw = String(parsed.digits || parsed.code || '').replace(/\s+/g, '');
+  if (!raw && !parsed.gtin13) return null;
+
+  const candidates = [];
+  if (parsed.gtin13) candidates.push(String(parsed.gtin13));
+  if (/^\d{14}$/.test(raw)) {
+    if (raw.startsWith('0')) candidates.push(raw.slice(1));
+    candidates.push(raw);
+  } else if (/^\d{13}$/.test(raw)) {
+    candidates.push(raw);
+  } else if (/^\d{12}$/.test(raw)) {
+    candidates.push('0' + raw);
+  }
+  for (const k of candidates) {
+    const hit = gtinIndex.get(k);
+    if (hit) return hit;
+  }
+  if (/^\d{9}$/.test(raw)) {
+    const hit = insuranceIndex.get(raw);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+// 규격 비교 키: 30정 ↔ 30T ↔ 30t → 30t, 90캡슐 ↔ 90C → 90c
+function voiceSpecKey(spec, unit) {
+  let t = String(spec || '').toLowerCase().replace(/\s+/g, '');
+  if (!t) return '';
+  if (/^\d[\d,]*$/.test(t)) t = t.replace(/,/g, '') + String(unit || '정').toLowerCase();
+  t = t.replace(/(\d[\d,]*)(캡슐|캡|c)(?=$|[\/·(]|병|ptp)/g, '$1c');
+  t = t.replace(/(\d[\d,]*)(정|t)(?=$|[\/·(]|병|ptp)/g, '$1t');
+  return t.replace(/,/g, '');
+}
+
+function scoreVoiceCandidate(d, qName, qStrength, qSpec) {
+  const head = d.headNorm || '';
+  if (!head) return 0;
+  let score = 0;
+  if (head === qName) score = 70;
+  else if (head.startsWith(qName)) score = 58;
+  else if (d.fullNorm && d.fullNorm.includes(qName)) score = 46;
+  else if (qName.length >= 3 && head.includes(qName)) score = 40;
+  else return 0;
+
+  if (qStrength) {
+    const st = qStrength.toLowerCase().replace(/밀리그램|밀리그람/g, 'mg').replace(/\s+/g, '');
+    if (head.includes(st)) score += 30;
+    else if (d.strengthTokens && d.strengthTokens.length) return 0; // 다른 함량 제품은 제외
+  }
+  if (qSpec) {
+    const cs = voiceSpecKey(d.spec, d.unit);
+    if (cs && cs === qSpec) score += 25;
+    else if (cs) score -= 8;
+  }
+  if (d.stocked) score += 5;
+  return score;
+}
+
+/**
+ * 말로 부르기 파싱 결과 → 약품 매칭 (우리 약국 사입 1순위 · 전국 마스터 2순위)
+ * @param {{name:string, strength?:string, spec?:string}} item
+ */
+export function matchDrugForVoice(item) {
+  if (!drugs || !item) return null;
+  const qName = normName(item.name || '');
+  if (qName.length < 2) return null;
+  const qStrength = String(item.strength || '').trim();
+  const qSpec = voiceSpecKey(item.spec || '', '');
+  const pick = (list) => {
+    let best = null;
+    let bestScore = 0;
+    if (!list) return { best, bestScore };
+    for (let i = 0; i < list.length; i++) {
+      const d = list[i];
+      const s = scoreVoiceCandidate(d, qName, qStrength, qSpec);
+      if (s > bestScore || (s === bestScore && s > 0 && best
+        && (d.headNorm || '').length < (best.headNorm || '').length)) {
+        best = d;
+        bestScore = s;
+      }
+    }
+    return { best, bestScore };
+  };
+  const first = pick(pharmacyDrugs);
+  if (first.best && first.bestScore >= 60) return first.best;
+  const second = pick(nationwideDrugs);
+  if (second.best && second.bestScore >= 60) return second.best;
+  if (first.best && first.bestScore >= 45) return first.best;
+  if (second.best && second.bestScore >= 45) return second.best;
+  return null;
+}

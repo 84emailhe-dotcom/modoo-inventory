@@ -114,14 +114,29 @@
       </div>
     </section>
 
-    <!-- ===================== 탭 2 · 약장 재고 (간소화: 사진 → 자동 인식 → 카드 → 저장) ===================== -->
+    <!-- ===================== 탭 2 · 약장 재고 (v2.7: 바코드 스캔 · 말로 부르기 메인 + 사진은 보조로 접힘) ===================== -->
     <section class="tab-panel" id="tab-shelf" role="tabpanel" aria-label="약장 재고" hidden>
       <div class="intro-card">
-        <p>약장 한 칸을 찍고 <b>사진에서 자동 인식</b>을 누르면 약품을 한 번에 찾아 드려요.</p>
-        <p class="intro-sub">가려진 곳만 <b>완통</b> 숫자로 고치면 돼요. 앨범에서는 사진 <b>여러 장을 한 번에</b> 골라도 돼요.</p>
+        <p>약 봉투·박스의 <b>바코드</b>를 찍거나 <b>말로</b> 부르면 약장 재고에 바로 담아 드려요.</p>
+        <p class="intro-sub">사진으로 한 번에 찾던 방법은 아래 <b>＋ 사진으로 찾기 (보조)</b>에 접어 두었어요.</p>
       </div>
 
-      <div class="card">
+      <!-- v2.7 메인: 바코드 스캔 · 말로 부르기 + 직접 추가 검색 -->
+      <div class="card shelf-main-card">
+        <div class="shelf-hero-actions">
+          <button type="button" class="btn btn-primary btn-hero" id="shelfBarcodeBtn"><span class="hero-icon" aria-hidden="true">📷</span> 바코드 스캔</button>
+          <button type="button" class="btn btn-voice btn-hero" id="shelfVoiceBtn"><span class="hero-icon" aria-hidden="true">🎤</span> 말로 부르기</button>
+        </div>
+        <div class="search-wrap shelf-direct-search">
+          <input type="search" id="shelfDrugSearch" class="input" placeholder="직접 추가: 약품명 검색" autocomplete="off" enterkeyhint="search">
+          <ul class="suggest-list" id="shelfDrugList" role="listbox" aria-label="약품 검색 결과" hidden></ul>
+        </div>
+      </div>
+
+      <!-- 보조: 사진 찍기 · 앨범 · 자동 인식 (기존 기능 그대로, 기본 접힘) -->
+      <details class="photo-fallback" id="shelfPhotoFallback">
+        <summary>＋ 사진으로 찾기 (보조)</summary>
+        <div class="card photo-fallback-body">
         <div class="photo-actions" id="shelfPhotoActions">
           <button type="button" class="btn btn-primary btn-big" id="shelfCameraBtn">사진 찍기</button>
           <button type="button" class="btn btn-outline btn-big" id="shelfGalleryBtn">앨범에서 고르기</button>
@@ -157,16 +172,13 @@
             <input type="text" id="shelfStaffInput" class="input" placeholder="예: 홍길동 — 한 번 넣으면 기억해요" autocomplete="name" maxlength="20">
           </div>
         </details>
-      </div>
+        </div>
+      </details>
 
       <div class="card">
         <h2 class="card-title">품목 <span class="count-badge-inline" id="shelfItemCount">0</span></h2>
-        <div class="search-wrap">
-          <input type="search" id="shelfDrugSearch" class="input" placeholder="직접 추가: 약품명 검색" autocomplete="off" enterkeyhint="search">
-          <ul class="suggest-list" id="shelfDrugList" role="listbox" aria-label="약품 검색 결과" hidden></ul>
-        </div>
         <div class="shelf-items" id="shelfItems"></div>
-        <p class="empty-hint" id="shelfItemsEmpty">사진에서 자동 인식하거나, 위 검색으로 직접 추가하세요.</p>
+        <p class="empty-hint" id="shelfItemsEmpty">바코드를 찍거나 말로 불러 보세요. 위 검색으로 직접 추가할 수도 있어요.</p>
       </div>
 
       <div class="card save-card">
@@ -240,6 +252,42 @@
 </div>
 
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<!-- v2.7 · 📷 바코드 스캔 바텀시트 (BarcodeDetector + 수동 숫자 입력) -->
+<div class="sheet-backdrop" id="barcodeSheet" hidden>
+  <div class="sheet barcode-sheet" role="dialog" aria-modal="true" aria-label="바코드 스캔">
+    <div class="sheet-head">
+      <h2 class="sheet-title">📷 바코드 스캔</h2>
+      <button type="button" class="sheet-close" id="barcodeSheetClose">닫기</button>
+    </div>
+    <p class="sheet-sub" id="barcodeStatus">바코드를 카메라 창 가운데에 비춰 주세요.</p>
+    <div class="barcode-cam-wrap" id="barcodeCamWrap">
+      <video id="barcodeVideo" class="barcode-video" playsinline muted></video>
+      <div class="barcode-frame" aria-hidden="true"></div>
+    </div>
+    <div class="barcode-manual">
+      <input id="barcodeManualInput" class="input" inputmode="numeric" autocomplete="off" placeholder="바코드 숫자 직접 입력 (13자리)" aria-label="바코드 숫자 직접 입력" enterkeyhint="done">
+      <button type="button" class="btn btn-outline btn-mid" id="barcodeManualBtn">확인</button>
+    </div>
+    <ul class="barcode-log" id="barcodeLog" aria-live="polite"></ul>
+  </div>
+</div>
+
+<!-- v2.7 · 🎤 말로 부르기 바텀시트 (SpeechRecognition + 직접 입력/수정 + 미리보기) -->
+<div class="sheet-backdrop" id="voiceSheet" hidden>
+  <div class="sheet voice-sheet" role="dialog" aria-modal="true" aria-label="말로 부르기">
+    <div class="sheet-head">
+      <h2 class="sheet-title">🎤 말로 부르기</h2>
+      <button type="button" class="sheet-close" id="voiceSheetClose">닫기</button>
+    </div>
+    <p class="sheet-sub">예: “로바젯 십에오 삼십정 육통, 글리아타민정 구십정 사통”</p>
+    <button type="button" class="btn btn-primary voice-mic-btn" id="voiceMicBtn">🎤 말하기 시작</button>
+    <p class="voice-status" id="voiceStatus" role="status"></p>
+    <textarea id="voiceText" class="voice-textarea" rows="2" placeholder="말한 내용이 여기에 받아써져요. 직접 고치거나 붙여넣어도 돼요." aria-label="말로 부른 내용 (직접 수정 가능)"></textarea>
+    <ul class="voice-preview" id="voicePreview" aria-live="polite"></ul>
+    <button type="button" class="btn btn-primary btn-big voice-add-btn" id="voiceAddBtn" disabled>목록에 추가</button>
+  </div>
+</div>
 
 <input type="file" id="pillInput" accept="image/*" hidden>
 <input type="file" id="shelfInput" accept="image/*" multiple hidden>

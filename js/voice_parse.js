@@ -1,0 +1,220 @@
+// ============================================================
+// 모두의 재고장 v2.7 — '말로 부르기' 로컬 한국어 파서 (API 비용 0)
+// ------------------------------------------------------------
+// 예) "로바젯 십에오 삼십정 육통, 글리아타민정 구십정 사통"
+//   → [
+//       { name:'로바젯', strength:'10/5', spec:'30정', qty:6, unit:'통' },
+//       { name:'글리아타민정', strength:'', spec:'90정', qty:4, unit:'통' }
+//     ]
+// · 구분자: , · 가운뎃점 · 줄바꿈 · '그리고' · '및', 또는 통/병/개/박스/갑 단위 뒤
+// · 한글 수사: 일/하나/한→1, 이/두→2, 삼/세→3, 사/네→4, 오/다섯→5, 육/여섯→6,
+//              칠→7, 팔→8, 구→9, 십→10, 백→100, 오백→500 …
+// · 강도 표현: 십에오→10/5, 십에십→10/10, 십에이십→10/20, 십에이점오→10/2.5
+// · 규격: 삼십정→30정, 구십정→90정, 오백정→500정, 백정→100정, 90캡슐 …
+// ============================================================
+
+const SINO_DIGIT = { 영: 0, 공: 0, 일: 1, 이: 2, 삼: 3, 사: 4, 오: 5, 육: 6, 륙: 6, 칠: 7, 팔: 8, 구: 9 };
+const SINO_UNIT = { 십: 10, 백: 100, 천: 1000, 만: 10000 };
+const NATIVE = {
+  하나: 1, 한: 1, 둘: 2, 두: 2, 셋: 3, 세: 3, 넷: 4, 네: 4,
+  다섯: 5, 여섯: 6, 일곱: 7, 여덟: 8, 아홉: 9, 열: 10,
+  스물: 20, 서른: 30, 마흔: 40, 쉰: 50, 예순: 60, 일흔: 70, 여든: 80, 아흔: 90,
+};
+
+const QTY_UNIT_SRC = '(?:박스|통|병|갑|개)';
+const SPEC_UNIT_SRC = '(?:캡슐|정|포|탭|T|t)';
+const STRENGTH_UNIT_SRC = '(?:밀리그램|밀리그람|mg|MG|Mg|mL|ml|%)';
+
+/** 한글 수사(십·백·천·만 + 한 글자 숫자, 또는 하나·둘·…·열) → 숫자 */
+export function sinoToNumber(input) {
+  const s = String(input || '').trim();
+  if (!s) return null;
+  if (/^\d+(?:\.\d+)?$/.test(s)) return Number(s);
+  if (NATIVE[s] !== undefined) return NATIVE[s];
+  // 소수: '이점오' → 2.5
+  if (s.includes('점')) {
+    const [a, b] = s.split('점');
+    const left = sinoToNumber(a === '' ? '영' : a);
+    const rightDigits = Array.from(b).map((ch) => SINO_DIGIT[ch]).filter((v) => v !== undefined).join('');
+    if (left === null || typeof left !== 'number' || !rightDigits) return null;
+    return parseFloat(`${left}.${rightDigits}`);
+  }
+  let total = 0;
+  let num = 0;
+  let used = false;
+  for (const ch of s) {
+    if (SINO_DIGIT[ch] !== undefined) { num = SINO_DIGIT[ch]; used = true; }
+    else if (SINO_UNIT[ch] !== undefined) { total += (num || 1) * SINO_UNIT[ch]; num = 0; used = true; }
+    else return null;
+  }
+  return used ? total + num : null;
+}
+
+/**
+ * 수사/수량 표현 → 숫자(예: 30) 또는 '10/5' 같은 강도 문자열
+ *   · '십에오' → '10/5'  · '십에이십' → '10/20'  · '삼십' → 30  · '육' → 6  · '30' → 30
+ */
+export function parseNumberExpr(input) {
+  const t = String(input || '').trim();
+  if (!t) return null;
+  // 아라비아 숫자: 10/5, 2.5, 30 …
+  if (/^\d+(?:\.\d+)?(?:\/\d+(?:\.\d+)?)+$/.test(t)) return t;
+  if (/^\d+(?:\.\d+)?$/.test(t)) return Number(t);
+  // '에'로 이은 강도 표현 (십에오, 십에십, 십에이십, 십에이점오 …)
+  if (t.includes('에')) {
+    const parts = t.split('에').filter(Boolean);
+    if (parts.length >= 2) {
+      const vals = parts.map((p) => sinoToNumber(p));
+      if (vals.every((v) => typeof v === 'number' && Number.isFinite(v))) return vals.join('/');
+    }
+  }
+  const n = sinoToNumber(t);
+  return n === null ? null : n;
+}
+
+function isIntegerNumber(v) {
+  return typeof v === 'number' && Number.isFinite(v) && Math.floor(v) === v;
+}
+
+/** 항목 경계로 자르기 — 구분자(, · 줄바꿈 · 그리고 · 및)와 통/병/개/박스/갑 단위 뒤 */
+export function splitVoiceSegments(text) {
+  let s = String(text || '').replace(/\r/g, '\n');
+  s = s.replace(/[,，、·ㆍ;；]/g, '\n').replace(/\s*(?:그리고|및)\s*/g, '\n');
+  // "완통"은 수량 단위(통)가 아니라 수량을 이끄는 말이므로 잠시 보호
+  s = s.replace(/완통/g, '\u0001');
+  // "육통 글리아…" / "육통글리아…" → 육통 뒤에서 자름
+  const afterUnit = new RegExp(`((?:[0-9]+|[가-힣]+)\\s?${QTY_UNIT_SRC})(?=\\s|[가-힣])`, 'g');
+  s = s.replace(afterUnit, '$1\n');
+  s = s.replace(/\u0001/g, '완통');
+  return s.split('\n').map((x) => x.trim()).filter(Boolean);
+}
+
+/** "삼십 정"처럼 띄어 쓴 수사 + 단위를 붙여 줌 ("삼십정") */
+function joinSpacedUnits(seg) {
+  const re = new RegExp(`([0-9]+|[가-힣]+)\\s+(?=(?:${SPEC_UNIT_SRC}|${QTY_UNIT_SRC})(?=\\s|$))`, 'g');
+  return String(seg || '').replace(re, '$1');
+}
+
+function cleanToken(tok) {
+  return String(tok || '').replace(/^[.\-~"'()[\]{}]+|[.\-~"'()[\]{}?!]+$/g, '').trim();
+}
+
+function normalizeSpecUnit(unit) {
+  if (unit === '캡슐') return '캡슐';
+  if (unit === '포') return '포';
+  return '정'; // 정 · T · t · 탭
+}
+
+function normalizeStrengthUnit(unit) {
+  const u = String(unit || '').toLowerCase();
+  if (u === '밀리그램' || u === '밀리그람' || u === 'mg') return 'mg';
+  if (u === 'ml') return 'ml';
+  return u; // g, %
+}
+
+/** 한 절(한 품목) 파싱 → { raw, name, strength, spec, qty, unit } | null */
+export function parseVoiceSegment(segment) {
+  const raw = String(segment || '').trim();
+  if (!raw) return null;
+  const text = joinSpacedUnits(raw);
+  const tokens = text.split(/\s+/).map(cleanToken).filter(Boolean);
+  if (!tokens.length) return null;
+
+  let qty = null;
+  let qtyUnit = '';
+  let spec = '';
+  let strength = '';
+  const bareInts = [];
+  const nameTokens = [];
+  let wantQty = false;
+
+  const qtyRe = new RegExp(`^(.+?)(${QTY_UNIT_SRC})$`);
+  const specRe = new RegExp(`^(.+?)(${SPEC_UNIT_SRC})$`);
+  const strengthRe = new RegExp(`^(.+?)(${STRENGTH_UNIT_SRC})$`);
+
+  for (const tok of tokens) {
+    if (tok === '완통' || tok === '완통수') { wantQty = true; continue; }
+
+    if (wantQty) {
+      const v = parseNumberExpr(tok);
+      if (isIntegerNumber(v)) { qty = v; qtyUnit = '통'; wantQty = false; continue; }
+      wantQty = false;
+    }
+
+    // 1) 수량 토큰: 육통 · 6통 · 두병 · 한박스 · 세개 …
+    const qm = tok.match(qtyRe);
+    if (qm) {
+      const v = parseNumberExpr(qm[1]);
+      if (isIntegerNumber(v)) {
+        qty = v;
+        qtyUnit = qm[2];
+        continue;
+      }
+    }
+
+    // 2) 규격 토큰: 삼십정 · 구십정 · 오백정 · 90캡슐 · 30T …
+    const sm = tok.match(specRe);
+    if (sm) {
+      const v = parseNumberExpr(sm[1]);
+      if (isIntegerNumber(v)) {
+        spec = `${v}${normalizeSpecUnit(sm[2])}`;
+        continue;
+      }
+    }
+
+    // 3) 함량 단위가 붙은 강도: 10/5밀리그램 · 10밀리그램 · 5mg · 0.4g …
+    const stm = tok.match(strengthRe);
+    if (stm) {
+      const v = parseNumberExpr(stm[1]);
+      if (typeof v === 'number' || (typeof v === 'string' && v.includes('/'))) {
+        strength = `${v}${normalizeStrengthUnit(stm[2])}`;
+        continue;
+      }
+    }
+
+    // 4) 단위 없는 수사/숫자: 십에오(→10/5) · 10/5 · 30(→나중에 수량/강도로)
+    const nv = parseNumberExpr(tok);
+    if (typeof nv === 'string' && nv.includes('/')) { strength = nv; continue; }
+    if (isIntegerNumber(nv)) { bareInts.push(nv); continue; }
+
+    nameTokens.push(tok);
+  }
+
+  // 단위 없이 말한 숫자: 마지막 숫자는 완통 수, 앞의 숫자는 함량으로
+  if (qty === null) {
+    if (bareInts.length) {
+      qty = bareInts.pop();
+      if (!strength && bareInts.length) strength = String(bareInts[bareInts.length - 1]);
+    } else {
+      qty = 1;
+    }
+  } else if (bareInts.length && !strength) {
+    strength = String(bareInts[bareInts.length - 1]);
+  }
+
+  const name = nameTokens.join(' ').trim();
+  if (!name) return null;
+  return {
+    raw,
+    name,
+    strength: String(strength || '').trim().toLowerCase(),
+    spec,
+    qty: Math.max(0, Math.min(999, qty)),
+    unit: qtyUnit || '통',
+  };
+}
+
+/**
+ * 전체 받아쓰기 텍스트 → { items:[…], ignored:[…] }
+ */
+export function parseVoiceText(text) {
+  const segments = splitVoiceSegments(text);
+  const items = [];
+  const ignored = [];
+  for (const seg of segments) {
+    const it = parseVoiceSegment(seg);
+    if (it) items.push(it);
+    else ignored.push(seg);
+  }
+  return { items, ignored };
+}

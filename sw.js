@@ -1,7 +1,7 @@
 // 모두의 재고장 — 서비스 워커 (앱 껍데기 오프라인 캐시)
 // 약품 목록(data/drug_master_light.json · data/pharmacy_drugs.json)과 설정(js/config.js)은
 // 네트워크 우선으로 새로 받고, 실패하면 캐시 사용.
-const CACHE = 'modoo-inventory-v9';
+const CACHE = 'modoo-inventory-v10';
 
 const PRECACHE = [
   './',
@@ -9,11 +9,13 @@ const PRECACHE = [
   './css/styles.css',
   './js/app.js',
   './js/analyze.js',
+  './js/barcode.js',
   './js/config.js',
   './js/counter.js',
   './js/exif.js',
   './js/drugs.js',
   './js/store.js',
+  './js/voice_parse.js',
   './manifest.webmanifest',
   './data/pharmacy_drugs.json',
   './icons/icon.svg',

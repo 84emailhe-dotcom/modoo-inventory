@@ -5,7 +5,9 @@
 // ============================================================
 import { analyzePills } from './counter.js';
 import { getPhotoTime } from './exif.js';
-import { loadDrugs, searchDrugs, searchDrugsByName, matchDrugFromAI, drugCount, stockedCount, normName as normDrugName } from './drugs.js';
+import { loadDrugs, searchDrugs, searchDrugsByName, matchDrugFromAI, matchDrugForVoice, findDrugByBarcode, barcodeStats, drugCount, stockedCount, normName as normDrugName } from './drugs.js';
+import { parseBarcode } from './barcode.js';
+import { parseVoiceText } from './voice_parse.js';
 import { analyzeShelfPhoto, isAnalyzeReady } from './analyze.js';
 import {
   putRecord, getAllRecords, deleteRecord,
@@ -545,23 +547,50 @@ function refreshAllOverlaps() {
   }
 }
 
-function addShelfItem(drug) {
+function createShelfItem(drug, opts = {}) {
   const id = sState.nextId++;
-  sState.items.push({
+  const qtyRaw = opts.qty === undefined ? 1 : Number(opts.qty);
+  const qty = Math.max(0, Math.min(999, Number.isFinite(qtyRaw) ? Math.round(qtyRaw) : 1));
+  const it = {
     id,
     drug,
-    specText: drug.specText || '',
-    w: 1, d: 1, h: 1,
+    specText: opts.specText !== undefined ? String(opts.specText || '') : (drug.specText || ''),
+    w: qty, d: 1, h: 1,
     empty: 0,
     openQty: 0,
     zeroState: null,
-    auto: false, confidence: null, openBox: false, unmatched: false, manualConfirmed: false, visibleCount: null,
-    strength: '',
-    note: '',
+    auto: false, confidence: null, openBox: !!opts.openBox, unmatched: !!opts.unmatched,
+    manualConfirmed: !!opts.manualConfirmed, visibleCount: null,
+    strength: opts.strength || '',
+    note: opts.note || '',
+    source: opts.source || '',
     photoId: null, photoNo: null, takenAt: null, takenSource: null, thumb: null,
     overlapWith: null, overlapKept: false, overlapMerged: null,
-  });
+  };
+  sState.items.push(it);
+  return it;
+}
+
+function addShelfItem(drug) {
+  createShelfItem(drug);
   renderShelfItems();
+}
+
+// v2.7: 바코드 연속 스캔·말로 부르기 — 같은 약+규격이 이미 있으면 새 카드 대신 완통을 더합니다
+function addOrIncrementShelfItem(drug, qty, opts = {}) {
+  const add = Math.max(0, Math.round(Number(qty) || 0));
+  const specText = opts.specText !== undefined ? String(opts.specText || '') : (drug.specText || '');
+  const key = overlapKeyOf({ drug, specText });
+  const existing = sState.items.find((x) => overlapKeyOf(x) === key);
+  if (existing) {
+    const before = Number(existing.w) || 0;
+    setItemBottles(existing, before + add);
+    renderShelfItems();
+    return { item: existing, isNew: false, before, total: existing.w };
+  }
+  const it = createShelfItem(drug, { ...opts, qty: add, specText });
+  renderShelfItems();
+  return { item: it, isNew: true, before: 0, total: it.w };
 }
 
 function getItem(id) { return sState.items.find((it) => it.id === id); }
@@ -640,6 +669,8 @@ function buildShelfItemCard(it) {
   //       모든 품목 카드에 항상 보입니다. 자동 인식으로 보험코드가 붙은 약도 1탭으로 바꿀 수 있어요.
   const badges = el('div', 'item-badges');
   if (it.auto) badges.append(el('span', 'item-badge auto', `자동 인식 ${Math.round((it.confidence ?? 0.5) * 100)}%`));
+  if (it.source === 'barcode') badges.append(el('span', 'item-badge barcode', '바코드'));
+  if (it.source === 'voice') badges.append(el('span', 'item-badge voice', '말로 부르기'));
   if (it.drug && it.drug.stocked) badges.append(el('span', 'item-badge stocked', '우리 사입'));
   if (it.auto && (it.confidence ?? 1) < 0.6 && !it.manualConfirmed) badges.append(el('span', 'item-badge warn', '확인 필요'));
   if (it.openBox) badges.append(el('span', 'item-badge openbox', '열린 박스'));
@@ -1095,6 +1126,444 @@ function pickReplaceDrug(d) {
   if (typeof y === 'number' && Math.abs((window.scrollY || 0) - y) > 0) {
     window.scrollTo({ top: y, behavior: 'auto' });
   }
+}
+
+// ============================================================
+// v2.7 · 📷 바코드 스캔 (API 비용 0 · BarcodeDetector + 수동 숫자 입력)
+// ============================================================
+const BARCODE_WANTED_FORMATS = ['ean_13', 'ean_8', 'code_128', 'data_matrix', 'qr_code'];
+const BARCODE_DEBOUNCE_MS = 1500;
+const bState = {
+  open: false,
+  stream: null,
+  detector: null,
+  timer: null,
+  busy: false,
+  lastCode: '',
+  lastAt: 0,
+  log: [],
+};
+
+function shortDrugName(name) {
+  return String(name || '').replace(/밀리그램/g, 'mg').replace(/\(.*$/, '').trim().slice(0, 40);
+}
+
+function vibrate(ms = 40) {
+  try { if (navigator.vibrate) navigator.vibrate(ms); } catch (_) {}
+}
+
+function setBarcodeStatus(text) {
+  const box = $('#barcodeStatus');
+  if (box) box.textContent = text || '';
+}
+
+function appendBarcodeLog(entry) {
+  bState.log.unshift(entry);
+  if (bState.log.length > 6) bState.log.length = 6;
+  const list = $('#barcodeLog');
+  if (!list) return;
+  list.textContent = '';
+  for (const e of bState.log) {
+    const li = el('li', e.matched ? '' : 'is-miss');
+    li.append(el('span', 'barcode-log-name', e.text));
+    const d = new Date(e.at || Date.now());
+    li.append(el('span', 'barcode-log-sub', `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`));
+    list.append(li);
+  }
+}
+
+function resetBarcodeDebounce() {
+  bState.lastCode = '';
+  bState.lastAt = 0;
+}
+
+/**
+ * 바코드 원문 하나 처리 — 카메라(BarcodeDetector) · 수동 숫자 입력 · QA 테스트가 모두 이 함수를 씁니다.
+ * · 같은 바코드는 1.5초 디바운스(손 떨림 연속 중복 방지)
+ * · 같은 약이 이미 목록에 있으면 완통 +1 (중복 카드 X), 새 약이면 완통 1 카드로 가나다순 삽입
+ */
+function handleBarcodeValue(rawValue, opts = {}) {
+  const parsed = parseBarcode(rawValue);
+  if (!parsed) return { ok: false, matched: false, message: '바코드 내용이 비어 있어요.' };
+  if (parsed.kind === 'text') {
+    const msg = '바코드 숫자가 아니라 글자예요. 약품의 EAN-13 · GS1 바코드를 비춰 주세요.';
+    setBarcodeStatus(msg);
+    return { ok: false, matched: false, parsed, message: msg };
+  }
+  const codeKey = String(parsed.digits || parsed.code || '');
+  const now = Date.now();
+  if (!opts.noDebounce && bState.lastCode === codeKey && now - bState.lastAt < BARCODE_DEBOUNCE_MS) {
+    return { ok: true, debounced: true, matched: false, parsed };
+  }
+  bState.lastCode = codeKey;
+  bState.lastAt = now;
+
+  const drug = findDrugByBarcode(parsed);
+  if (!drug) {
+    const msg = parsed.kind === 'insurance'
+      ? `보험코드 ${codeKey} — 약품 목록에서 찾지 못했어요.`
+      : `바코드 ${codeKey} — 우리 사입 목록의 표준코드에 없어요. 약품명으로 직접 추가해 주세요.`;
+    setBarcodeStatus(msg);
+    appendBarcodeLog({ matched: false, text: `못 찾음 · ${codeKey}`, at: now });
+    if (opts.source !== 'silent') showToast('목록에 없는 바코드예요', 2000);
+    return { ok: true, matched: false, parsed, message: msg };
+  }
+
+  const res = addOrIncrementShelfItem(drug, 1, {
+    source: 'barcode',
+    note: `바코드 ${parsed.gtin13 || parsed.code}`,
+  });
+  const shortName = shortDrugName(drug.name);
+  const msg = res.isNew ? `${shortName} · 완통 1` : `${shortName} · 완통 +1 (${res.total}통)`;
+  setBarcodeStatus(msg);
+  appendBarcodeLog({ matched: true, text: msg, at: now });
+  vibrate(40);
+  showToast(msg, 1800);
+  return { ok: true, matched: true, drug, parsed, isNew: res.isNew, total: res.total, before: res.before, message: msg };
+}
+
+async function detectBarcodeSupport() {
+  if (typeof window.BarcodeDetector === 'undefined') return [];
+  try {
+    if (typeof window.BarcodeDetector.getSupportedFormats === 'function') {
+      const list = await window.BarcodeDetector.getSupportedFormats();
+      return BARCODE_WANTED_FORMATS.filter((f) => list.includes(f));
+    }
+    return BARCODE_WANTED_FORMATS.slice();
+  } catch (_) {
+    return [];
+  }
+}
+
+function stopBarcodeCamera() {
+  if (bState.timer) { clearInterval(bState.timer); bState.timer = null; }
+  bState.busy = false;
+  if (bState.stream) {
+    try { bState.stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+    bState.stream = null;
+  }
+  const video = $('#barcodeVideo');
+  if (video) {
+    try { video.pause(); } catch (_) {}
+    video.srcObject = null;
+  }
+  bState.detector = null;
+}
+
+function startBarcodeLoop() {
+  if (bState.timer) { clearInterval(bState.timer); bState.timer = null; }
+  bState.timer = setInterval(async () => {
+    const video = $('#barcodeVideo');
+    if (bState.busy || !bState.detector || !video || video.readyState < 2) return;
+    bState.busy = true;
+    try {
+      const codes = await bState.detector.detect(video);
+      for (const c of codes || []) {
+        if (c && c.rawValue) handleBarcodeValue(c.rawValue, { source: 'camera' });
+      }
+    } catch (_) {
+      // 프레임 한 장을 못 읽는 건 흔한 일이라 조용히 넘어갑니다
+    } finally {
+      bState.busy = false;
+    }
+  }, 220);
+}
+
+async function openBarcodeSheet() {
+  const sheet = $('#barcodeSheet');
+  if (!sheet) return;
+  ensureDrugsLoaded();
+  resetBarcodeDebounce();
+  bState.log = [];
+  const list = $('#barcodeLog');
+  if (list) list.textContent = '';
+  sheet.hidden = false;
+  bState.open = true;
+  const wrap = $('#barcodeCamWrap');
+  const manual = $('#barcodeManualInput');
+  if (manual) manual.value = '';
+  if (wrap) wrap.hidden = false;
+  setBarcodeStatus('바코드를 카메라 창 가운데에 비춰 주세요.');
+
+  const formats = await detectBarcodeSupport();
+  if (!formats.length) {
+    // 미지원 브라우저: 안내 문구 + 수동 숫자 입력칸 즉시 노출
+    if (wrap) wrap.hidden = true;
+    setBarcodeStatus('이 브라우저는 바코드 자동 인식을 지원하지 않아요. 아래 칸에 바코드 숫자를 직접 입력해 주세요.');
+    if (manual) { try { manual.focus({ preventScroll: true }); } catch (_) { manual.focus(); } }
+    return;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    if (wrap) wrap.hidden = true;
+    setBarcodeStatus('카메라를 열 수 없어요. 아래 칸에 바코드 숫자를 직접 입력해 주세요.');
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false,
+    });
+    if (!bState.open) { // 여는 사이 시트가 닫혔으면 바로 정리
+      try { stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+      return;
+    }
+    bState.stream = stream;
+    const video = $('#barcodeVideo');
+    video.srcObject = stream;
+    try { await video.play(); } catch (_) {}
+    try {
+      bState.detector = new window.BarcodeDetector({ formats });
+    } catch (_) {
+      bState.detector = new window.BarcodeDetector();
+    }
+    startBarcodeLoop();
+  } catch (err) {
+    if (wrap) wrap.hidden = true;
+    const denied = err && (err.name === 'NotAllowedError' || err.name === 'SecurityError');
+    setBarcodeStatus(denied
+      ? '카메라 권한이 꺼져 있어요. 주소창의 카메라 권한을 허용하거나, 아래 칸에 바코드 숫자를 직접 입력해 주세요.'
+      : '카메라를 열 수 없어요. 아래 칸에 바코드 숫자를 직접 입력해 주세요.');
+  }
+}
+
+function closeBarcodeSheet() {
+  const sheet = $('#barcodeSheet');
+  if (sheet) sheet.hidden = true;
+  bState.open = false;
+  stopBarcodeCamera();
+  resetBarcodeDebounce();
+}
+
+function onBarcodeManualSubmit() {
+  const input = $('#barcodeManualInput');
+  const raw = ((input && input.value) || '').replace(/[^\d]/g, '');
+  if (!raw) {
+    setBarcodeStatus('바코드 숫자를 입력해 주세요.');
+    if (input) input.focus();
+    return;
+  }
+  const res = handleBarcodeValue(raw, { source: 'manual' });
+  if (res && res.matched && input) {
+    input.value = '';
+    input.focus();
+  }
+}
+
+// ============================================================
+// v2.7 · 🎤 말로 부르기 (SpeechRecognition + 로컬 한국어 파서)
+// ============================================================
+const vState = {
+  recognition: null,
+  listening: false,
+  speechBase: '',
+  stopRequested: false,
+  parsed: [],
+  preview: [],
+};
+
+function voiceRecognitionCtor() {
+  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+}
+
+function setVoiceStatus(text, isError) {
+  const box = $('#voiceStatus');
+  if (!box) return;
+  box.textContent = text || '';
+  box.className = 'voice-status' + (isError ? ' is-error' : '');
+}
+
+function setVoiceMicUi() {
+  const btn = $('#voiceMicBtn');
+  if (!btn) return;
+  btn.classList.toggle('is-listening', vState.listening);
+  btn.textContent = vState.listening ? '■ 말하기 멈추기' : '🎤 말하기 시작';
+  btn.setAttribute('aria-pressed', vState.listening ? 'true' : 'false');
+}
+
+function updateVoicePreview() {
+  const area = $('#voiceText');
+  const box = $('#voicePreview');
+  const addBtn = $('#voiceAddBtn');
+  const text = (area && area.value) || '';
+  const res = parseVoiceText(text);
+  vState.parsed = res.items;
+  vState.preview = res.items.map((item) => ({ item, drug: matchDrugForVoice(item) }));
+  if (box) {
+    box.textContent = '';
+    for (const { item, drug } of vState.preview) {
+      const li = el('li', 'voice-preview-item' + (drug ? '' : ' is-miss'));
+      const top = el('div', 'voice-pv-top');
+      top.append(el('span', 'voice-pv-name', drug ? drug.name : item.name));
+      top.append(el('span', 'voice-pv-qty', `${item.qty}${item.unit || '통'}`));
+      li.append(top);
+      if (drug) {
+        const specText = item.spec || drug.specText || '';
+        const bits = [drugCodeText(drug.code)];
+        if (specText) bits.push(`규격 ${specText}`);
+        if (item.strength) bits.push(`함량 ${item.strength}`);
+        bits.push(drug.stocked ? '우리 사입' : '전국 마스터');
+        li.append(el('div', 'voice-pv-sub', bits.join(' · ')));
+      } else {
+        li.append(el('div', 'voice-pv-sub',
+          `${item.spec ? '규격 ' + item.spec + ' · ' : ''}목록에서 못 찾았어요 — 그대로 추가하면 ‘약품 확인 필요’로 들어가요`));
+      }
+      box.append(li);
+    }
+  }
+  if (addBtn) {
+    const n = vState.preview.length;
+    addBtn.disabled = n === 0;
+    addBtn.textContent = n ? `목록에 추가 (${n}품목)` : '목록에 추가';
+  }
+}
+
+function stopVoiceListening() {
+  vState.stopRequested = true;
+  if (vState.recognition) {
+    try { vState.recognition.stop(); } catch (_) {}
+  }
+  vState.listening = false;
+  setVoiceMicUi();
+  setVoiceStatus('말하기를 멈췄어요. 내용을 확인하고 ‘목록에 추가’를 눌러 주세요.');
+}
+
+function startVoiceListening() {
+  const Ctor = voiceRecognitionCtor();
+  if (!Ctor) {
+    setVoiceStatus('이 브라우저는 음성 인식을 지원하지 않아요. 아래 칸에 직접 입력하거나 붙여넣어 주세요.', true);
+    return;
+  }
+  if (vState.listening) { stopVoiceListening(); return; }
+  const area = $('#voiceText');
+  vState.speechBase = ((area && area.value) || '').trim();
+  vState.stopRequested = false;
+
+  if (!vState.recognition) {
+    const rec = new Ctor();
+    rec.lang = 'ko-KR';
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.maxAlternatives = 1;
+    rec.onstart = () => {
+      vState.listening = true;
+      setVoiceMicUi();
+      setVoiceStatus('듣고 있어요… 약 이름·규격·통 수를 말해 주세요.');
+    };
+    rec.onresult = (ev) => {
+      let finalText = '';
+      let interim = '';
+      for (let i = 0; i < ev.results.length; i++) {
+        const r = ev.results[i];
+        const t = r && r[0] ? r[0].transcript : '';
+        if (r.isFinal) finalText += t;
+        else interim += t;
+      }
+      const a = $('#voiceText');
+      const base = vState.speechBase ? vState.speechBase + ' ' : '';
+      if (a) a.value = (base + finalText + interim).trim();
+      updateVoicePreview();
+    };
+    rec.onerror = (ev) => {
+      const code = ev && ev.error;
+      if (code === 'not-allowed' || code === 'service-not-allowed') {
+        setVoiceStatus('마이크 권한이 필요해요. 주소창의 마이크 권한을 허용하거나 아래 칸에 직접 입력해 주세요.', true);
+        vState.stopRequested = true;
+      } else if (code === 'no-speech') {
+        setVoiceStatus('소리가 들리지 않았어요. 다시 말해 보거나 아래 칸에 직접 입력해 주세요.', true);
+        vState.stopRequested = true;
+      } else if (code === 'aborted') {
+        // 사용자가 멈춘 경우는 조용히 넘어갑니다
+      } else if (code !== 'network') {
+        setVoiceStatus('음성 인식에 문제가 있어요. 아래 칸에 직접 입력해 주세요.', true);
+        vState.stopRequested = true;
+      }
+    };
+    rec.onend = () => {
+      if (vState.listening && !vState.stopRequested) {
+        // continuous 모드에서 브라우저가 자동으로 끊은 경우 다시 이어서 듣기
+        try { rec.start(); return; } catch (_) {}
+      }
+      vState.listening = false;
+      setVoiceMicUi();
+      if (!vState.stopRequested) setVoiceStatus('듣기를 마쳤어요. 내용을 확인하고 ‘목록에 추가’를 눌러 주세요.');
+    };
+    vState.recognition = rec;
+  }
+  try {
+    vState.recognition.start();
+    vState.listening = true;
+    setVoiceMicUi();
+    setVoiceStatus('듣고 있어요… 약 이름·규격·통 수를 말해 주세요.');
+  } catch (_) {
+    try { vState.recognition.stop(); } catch (_) {}
+    vState.listening = false;
+    setVoiceMicUi();
+  }
+}
+
+function openVoiceSheet() {
+  const sheet = $('#voiceSheet');
+  if (!sheet) return;
+  sheet.hidden = false;
+  vState.stopRequested = true;
+  if (vState.recognition) { try { vState.recognition.stop(); } catch (_) {} }
+  vState.listening = false;
+  setVoiceMicUi();
+  const area = $('#voiceText');
+  if (area) area.value = '';
+  updateVoicePreview();
+  if (!voiceRecognitionCtor()) {
+    setVoiceStatus('이 브라우저는 음성 인식을 지원하지 않아요. 아래 칸에 직접 입력하거나 붙여넣어 주세요.', true);
+  } else {
+    setVoiceStatus('‘말하기 시작’을 누르고 말하거나, 아래 칸에 직접 입력해 주세요.');
+  }
+  if (area) { try { area.focus({ preventScroll: true }); } catch (_) { area.focus(); } }
+  ensureDrugsLoaded().then(() => { if (!sheet.hidden) updateVoicePreview(); });
+}
+
+function closeVoiceSheet() {
+  const sheet = $('#voiceSheet');
+  if (sheet) sheet.hidden = true;
+  vState.stopRequested = true;
+  if (vState.recognition) { try { vState.recognition.stop(); } catch (_) {} }
+  vState.listening = false;
+  setVoiceMicUi();
+}
+
+function addVoiceItems() {
+  updateVoicePreview();
+  if (!vState.preview.length) {
+    showToast('먼저 약 이름과 통 수를 말하거나 입력해 주세요.');
+    return { added: 0, merged: 0 };
+  }
+  let added = 0;
+  let merged = 0;
+  for (const { item, drug } of vState.preview) {
+    const matched = drug || null;
+    const targetDrug = matched || {
+      code: '',
+      name: item.name,
+      spec: item.spec || '',
+      unit: guessUnit(item.spec),
+      specText: item.spec || '',
+      stocked: false,
+    };
+    const opts = {
+      source: 'voice',
+      specText: item.spec || (matched ? matched.specText : '') || '',
+      strength: item.strength || '',
+      manualConfirmed: true, // 말한 내용을 미리보기로 확인하고 추가함
+      unmatched: !matched,
+    };
+    if (!matched) opts.note = '말로 부르기 · 약품 확인 필요';
+    else if (item.strength) opts.note = `말로 부르기 · 함량 ${item.strength}`;
+    else opts.note = '말로 부르기';
+    const res = addOrIncrementShelfItem(targetDrug, item.qty || 1, opts);
+    if (res.isNew) added++; else merged++;
+  }
+  closeVoiceSheet();
+  showToast(`말로 부르기로 ${added + merged}품목을 담았어요${merged ? ` (기존 ${merged}품목은 완통 합산)` : ''}`, 2600);
+  return { added, merged };
 }
 
 // ---------- 약장 사진 · 자동 인식 ----------
@@ -2065,13 +2534,37 @@ function bindEvents() {
       closeReplaceSheet();
     }
   });
+  const voiceSheet = $('#voiceSheet');
+  const barcodeSheet = $('#barcodeSheet');
   document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && replaceSheet && !replaceSheet.hidden) closeReplaceSheet();
+    if (ev.key !== 'Escape') return;
+    if (replaceSheet && !replaceSheet.hidden) closeReplaceSheet();
+    if (barcodeSheet && !barcodeSheet.hidden) closeBarcodeSheet();
+    if (voiceSheet && !voiceSheet.hidden) closeVoiceSheet();
   });
   $('#shelfItems').addEventListener('click', onShelfItemsClick);
   $('#shelfItems').addEventListener('input', onShelfItemsInput);
   $('#shelfItems').addEventListener('change', onShelfItemsChange);
   $('#shelfSaveBtn').addEventListener('click', saveShelfRecords);
+
+  // ---- v2.7 바코드 스캔 · 말로 부르기 ----
+  $('#shelfBarcodeBtn').addEventListener('click', openBarcodeSheet);
+  $('#shelfVoiceBtn').addEventListener('click', openVoiceSheet);
+  if (barcodeSheet) {
+    barcodeSheet.addEventListener('click', (ev) => { if (ev.target === barcodeSheet) closeBarcodeSheet(); });
+  }
+  $('#barcodeSheetClose').addEventListener('click', closeBarcodeSheet);
+  $('#barcodeManualBtn').addEventListener('click', onBarcodeManualSubmit);
+  $('#barcodeManualInput').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') { ev.preventDefault(); onBarcodeManualSubmit(); }
+  });
+  if (voiceSheet) {
+    voiceSheet.addEventListener('click', (ev) => { if (ev.target === voiceSheet) closeVoiceSheet(); });
+  }
+  $('#voiceSheetClose').addEventListener('click', closeVoiceSheet);
+  $('#voiceMicBtn').addEventListener('click', startVoiceListening);
+  $('#voiceText').addEventListener('input', updateVoicePreview);
+  $('#voiceAddBtn').addEventListener('click', addVoiceItems);
 
   // ---- 재고장 기록 ----
   $('#recordViewToggle').addEventListener('click', (ev) => {
@@ -2178,6 +2671,11 @@ async function init() {
     getDots: () => cState.dots.map((d) => ({ x: d.x, y: d.y, r: d.r, kind: d.kind })),
     analyzePills,
     matchDrugFromAI,
+    matchDrugForVoice,
+    findDrugByBarcode,
+    barcodeStats,
+    parseBarcode,
+    parseVoiceText,
     drugCount,
     stockedCount,
     normSpecKey,
@@ -2191,6 +2689,17 @@ async function init() {
     connectWithCode,
     runShelfAutoRecognize,
     makeRecogDataUrl,
+    // v2.7
+    barcodeState: bState,
+    voiceState: vState,
+    handleBarcodeValue,
+    openBarcodeSheet,
+    closeBarcodeSheet,
+    openVoiceSheet,
+    closeVoiceSheet,
+    updateVoicePreview,
+    addVoiceItems,
+    shortDrugName,
   };
 }
 

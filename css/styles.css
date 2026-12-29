@@ -824,6 +824,113 @@ details.item-extra > summary { font-size: 12.5px; color: var(--muted); min-heigh
   border-radius: 10px; padding: 5px 9px;
 }
 
+/* ============================================================
+   v2.7 — 📷 바코드 스캔 · 🎤 말로 부르기 메인 (사진 자동 인식은 접힌 보조)
+   ============================================================ */
+.shelf-main-card { padding: 13px 13px 12px; }
+.shelf-hero-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
+.btn-hero {
+  min-height: 68px; font-size: 17.5px; padding: 0 8px; gap: 6px;
+  border-radius: 16px; white-space: nowrap;
+}
+.btn-hero .hero-icon { font-size: 21px; line-height: 1; }
+.btn-voice {
+  background: var(--accent-soft); color: var(--accent-deep);
+  border: 1.5px solid var(--accent-line);
+}
+.btn-voice:active { background: #D1EBEF; }
+.shelf-direct-search { margin-top: 11px; }
+.shelf-direct-search .input { min-height: 46px; font-size: 15px; }
+
+/* ＋ 사진으로 찾기 (보조) — 기존 사진·앨범·자동 인식 영역, 기본 접힘 */
+details.photo-fallback {
+  background: var(--surface);
+  border: 1.5px solid var(--line);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-card);
+  margin-top: 0;
+}
+details.photo-fallback > summary {
+  list-style: none; cursor: pointer; -webkit-tap-highlight-color: transparent;
+  min-height: 48px; padding: 12px 15px;
+  display: flex; align-items: center;
+  font-size: 14px; font-weight: 800; color: var(--accent-dark);
+}
+details.photo-fallback > summary::-webkit-details-marker { display: none; }
+details.photo-fallback[open] > summary { color: var(--accent-deep); border-bottom: 1px dashed var(--line-strong); }
+details.photo-fallback > .photo-fallback-body {
+  border: 0; box-shadow: none; border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+  background: transparent; padding-top: 12px;
+}
+
+/* 바코드 스캔 시트 */
+.barcode-sheet { gap: 10px; }
+.barcode-cam-wrap {
+  position: relative; width: 100%; aspect-ratio: 4 / 3; flex: none;
+  background: #0B1A1B; border-radius: var(--radius); overflow: hidden;
+}
+.barcode-video { display: block; width: 100%; height: 100%; object-fit: cover; }
+.barcode-frame {
+  position: absolute; left: 9%; right: 9%; top: 30%; bottom: 30%;
+  border: 2.5px solid #6EE7A8; border-radius: 12px;
+  box-shadow: 0 0 0 999px rgba(6, 18, 19, .34);
+  pointer-events: none;
+}
+.barcode-manual { display: flex; align-items: center; gap: 8px; flex: none; }
+.barcode-manual .input { flex: 1; min-width: 0; min-height: 48px; font-size: 15px; }
+.barcode-manual .btn { flex: none; }
+.barcode-log {
+  flex: 1; min-height: 0; max-height: 22vh; overflow-y: auto;
+  -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
+}
+.barcode-log:empty { display: none; }
+.barcode-log li {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 2px; border-bottom: 1px solid var(--line);
+  font-size: 13px; font-weight: 800; color: var(--ink);
+}
+.barcode-log li:last-child { border-bottom: 0; }
+.barcode-log li.is-miss { color: var(--amber-dark); }
+.barcode-log .barcode-log-name { min-width: 0; word-break: keep-all; overflow-wrap: anywhere; }
+.barcode-log .barcode-log-sub { flex: none; font-size: 12px; font-weight: 700; color: var(--muted); }
+
+/* 말로 부르기 시트 */
+.voice-sheet { gap: 9px; }
+.voice-mic-btn { width: 100%; flex: none; min-height: 58px; font-size: 17.5px; }
+.voice-mic-btn.is-listening { background: var(--danger); box-shadow: 0 6px 16px rgba(201, 59, 59, .28); }
+.voice-status { flex: none; min-height: 1.2em; font-size: 12.5px; font-weight: 700; color: var(--muted); line-height: 1.4; }
+.voice-status.is-error { color: var(--amber-dark); }
+.voice-textarea {
+  flex: none; width: 100%; min-height: 76px; resize: vertical;
+  border: 1.5px solid var(--line-strong); border-radius: var(--radius);
+  background: var(--surface); color: var(--ink);
+  padding: 11px 13px; font-size: 15.5px; line-height: 1.5;
+}
+.voice-textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(15, 126, 140, .14); }
+.voice-preview {
+  flex: 1; min-height: 46px; max-height: 30vh; overflow-y: auto;
+  -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.voice-preview:empty::before {
+  content: "말하거나 입력하면 여기에 미리 보여 드려요.";
+  display: block; padding: 8px 4px;
+  font-size: 13px; font-weight: 600; color: var(--muted);
+}
+.voice-preview-item {
+  border: 1.5px solid var(--accent-line); background: var(--accent-soft-2);
+  border-radius: 12px; padding: 8px 11px;
+}
+.voice-preview-item.is-miss { border-color: var(--amber-line); background: var(--amber-soft); }
+.voice-pv-top { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.voice-pv-name { font-size: 14.5px; font-weight: 800; color: var(--ink); line-height: 1.35; min-width: 0; }
+.voice-pv-qty { margin-left: auto; flex: none; font-size: 14.5px; font-weight: 800; color: var(--accent-deep); }
+.voice-preview-item.is-miss .voice-pv-qty { color: var(--amber-dark); }
+.voice-pv-sub { font-size: 12.5px; color: var(--muted); margin-top: 2px; line-height: 1.4; }
+.voice-add-btn { width: 100%; flex: none; }
+.item-badge.barcode { background: var(--pill-green-soft); color: var(--pill-green-dark); border: 1px solid #BFE3D3; }
+.item-badge.voice { background: var(--accent-soft); color: var(--accent-deep); border: 1px solid var(--accent-line); }
+
 /* ---------- 좁은 화면 보정 ---------- */
 @media (max-width: 350px) {
   .view-tab { font-size: 13px; }
@@ -832,4 +939,6 @@ details.item-extra > summary { font-size: 12.5px; color: var(--muted); min-heigh
   .qty-btn.reset { font-size: 12.5px; }
   .qty-input { width: 108px; }
   .photo-actions { grid-template-columns: 1fr; }
+  .btn-hero { font-size: 15px; min-height: 60px; }
+  .btn-hero .hero-icon { font-size: 18px; }
 }
