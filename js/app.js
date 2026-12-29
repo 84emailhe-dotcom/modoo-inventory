@@ -65,6 +65,7 @@ const state = {
   tab: 'counter',
   records: [],
   filter: 'all',
+  recordView: 'summary', // v2.5: 재고장 기록 기본 화면 = 품목별 합계 ('detail' = 개별 기록)
   sync: null,
 };
 
@@ -470,6 +471,9 @@ function guessUnit(specText) {
   return '정';
 }
 
+// 약품을 바꿀 때 규격 끝의 단위만 갈아끼울 수 있는 단순 단위(30캡슐 ↔ 30정 ↔ 30포)
+const SIMPLE_UNITS = ['정', '캡슐', '포'];
+
 // 보험코드 표시: 비급여(gtin:) 는 표준코드로 보여 줍니다
 function drugCodeText(code) {
   const c = String(code || '').trim();
@@ -538,7 +542,7 @@ function addShelfItem(drug) {
     empty: 0,
     openQty: 0,
     zeroState: null,
-    auto: false, confidence: null, openBox: false, unmatched: false, visibleCount: null,
+    auto: false, confidence: null, openBox: false, unmatched: false, manualConfirmed: false, visibleCount: null,
     strength: '',
     note: '',
     photoId: null, photoNo: null, takenAt: null, takenSource: null, thumb: null,
@@ -615,24 +619,22 @@ function buildShelfItemCard(it) {
   if (it.auto && it.visibleCount) subParts.push(`앞줄 보이는 개수 ${it.visibleCount}개`);
   title.append(el('div', 'item-sub', subParts.join(' · ')));
 
-  if (it.auto || it.unmatched || it.openBox || overlapTarget || it.overlapMerged || (it.drug && it.drug.stocked)) {
-    const badges = el('div', 'item-badges');
-    if (it.auto) badges.append(el('span', 'item-badge auto', `자동 인식 ${Math.round((it.confidence ?? 0.5) * 100)}%`));
-    if (it.drug && it.drug.stocked) badges.append(el('span', 'item-badge stocked', '우리 사입'));
-    if (it.auto && (it.confidence ?? 1) < 0.6) badges.append(el('span', 'item-badge warn', '확인 필요'));
-    if (it.openBox) badges.append(el('span', 'item-badge openbox', '열린 박스'));
-    if (overlapTarget) badges.append(el('span', 'item-badge overlap', '겹침 의심'));
-    if (it.overlapMerged) badges.append(el('span', 'item-badge merged', '겹침 통합'));
-    if (it.unmatched) {
-      badges.append(el('span', 'item-badge danger', '약품 확인 필요'));
-      const rep = el('button', 'link-btn item-replace-btn', '약품 바꾸기');
-      rep.type = 'button';
-      rep.dataset.action = 'item-replace';
-      rep.dataset.id = String(it.id);
-      badges.append(rep);
-    }
-    title.append(badges);
-  }
+  // v2.5: 배지 줄과 '약품 바꾸기'는 매칭이 끝난 카드(보험코드 연결·우리 사입)를 포함한
+  //       모든 품목 카드에 항상 보입니다. 자동 인식으로 보험코드가 붙은 약도 1탭으로 바꿀 수 있어요.
+  const badges = el('div', 'item-badges');
+  if (it.auto) badges.append(el('span', 'item-badge auto', `자동 인식 ${Math.round((it.confidence ?? 0.5) * 100)}%`));
+  if (it.drug && it.drug.stocked) badges.append(el('span', 'item-badge stocked', '우리 사입'));
+  if (it.auto && (it.confidence ?? 1) < 0.6 && !it.manualConfirmed) badges.append(el('span', 'item-badge warn', '확인 필요'));
+  if (it.openBox) badges.append(el('span', 'item-badge openbox', '열린 박스'));
+  if (overlapTarget) badges.append(el('span', 'item-badge overlap', '겹침 의심'));
+  if (it.overlapMerged) badges.append(el('span', 'item-badge merged', '겹침 통합'));
+  if (it.unmatched) badges.append(el('span', 'item-badge danger', '약품 확인 필요'));
+  const rep = el('button', 'link-btn item-replace-btn', '약품 바꾸기');
+  rep.type = 'button';
+  rep.dataset.action = 'item-replace';
+  rep.dataset.id = String(it.id);
+  badges.append(rep);
+  title.append(badges);
   head.append(title);
 
   const del = el('button', 'item-del', '✕');
@@ -1058,6 +1060,7 @@ function applyRecognizedItems(items, opts = {}) {
       confidence: conf,
       openBox: !!it.has_open_box,
       unmatched,
+      manualConfirmed: false,
       visibleCount: visible,
       strength,
       note: noteBits.join(' · '),
@@ -1530,11 +1533,90 @@ function buildRecordCard(r) {
   return card;
 }
 
+// v2.5: 재고장 기록 기본 화면 = 품목별 합계
+//  · 약장 재고는 보험코드 + 규격(30C/30캡슐처럼 같은 규격은 통일), 보험코드가 없으면
+//    약품명(공백 제거 · 소문자) + 규격으로 묶어 완통 수와 총수량(개봉 잔여 포함)을 합산합니다.
+//  · 알약 카운터 기록은 알약 수량을 따로 합산합니다.
+//  · 원본 개별 기록(촬영 시각 · 삭제)은 '개별 기록' 전환에서 그대로 보고, CSV 내보내기도 원본 그대로입니다.
+function summaryKeyOf(r) {
+  const code = String(r.drugCode || '').trim();
+  const spec = normSpecKey(r.spec);
+  const base = code
+    ? `code:${code}`
+    : `name:${String(r.drugName || '').toLowerCase().replace(/\s+/g, '')}`;
+  return `${r.kind === 'pill' ? 'pill' : 'shelf'}|${base}|${spec}`;
+}
+
+function buildSummaryGroups(records) {
+  const map = new Map();
+  for (const r of records) {
+    const key = summaryKeyOf(r);
+    let g = map.get(key);
+    if (!g) {
+      g = {
+        key,
+        kind: r.kind === 'pill' ? 'pill' : 'shelf',
+        drugName: r.drugName || '(약품명 없음)',
+        drugCode: r.drugCode || '',
+        spec: r.spec || '',
+        unit: r.unit || '정',
+        bottles: 0, openQty: 0, totalQty: 0, hasTotalQty: false, pillQty: 0,
+      };
+      map.set(key, g);
+    }
+    if (g.kind === 'pill') {
+      g.pillQty += Number(r.qty) || 0;
+    } else {
+      g.bottles += Number(r.fullBottles) || 0;
+      g.openQty += Number(r.openQty) || 0;
+      if (r.totalQty !== null && r.totalQty !== undefined && Number.isFinite(Number(r.totalQty))) {
+        g.totalQty += Number(r.totalQty);
+        g.hasTotalQty = true;
+      }
+    }
+  }
+  return Array.from(map.values()).sort((a, b) =>
+    a.drugName.localeCompare(b.drugName, 'ko') || String(a.spec).localeCompare(String(b.spec), 'ko'));
+}
+
+function buildSummaryCard(g) {
+  const card = el('article', 'sum-card');
+  card.dataset.key = g.key;
+  const title = el('div', 'sum-title');
+  title.append(el('div', 'rec-name', g.drugName));
+  const subParts = [];
+  if (g.kind === 'pill') subParts.push('알약 카운터');
+  subParts.push(drugCodeText(g.drugCode));
+  if (g.spec) subParts.push(g.spec);
+  title.append(el('div', 'rec-spec', subParts.join(' · ')));
+  card.append(title);
+
+  const totals = el('div', 'sum-totals');
+  if (g.kind === 'pill') {
+    totals.append(el('b', '', `총 ${g.pillQty.toLocaleString('ko-KR')}${g.unit}`));
+  } else {
+    const bits = [`총 ${g.bottles}통`];
+    if (g.hasTotalQty) bits.push(`${g.totalQty.toLocaleString('ko-KR')}${g.unit}`);
+    else if (g.openQty > 0) bits.push(`개봉 ${g.openQty.toLocaleString('ko-KR')}${g.unit}`);
+    totals.append(el('b', '', bits.join(' · ')));
+    if (g.hasTotalQty && g.openQty > 0) {
+      totals.append(el('span', 'sum-sub', `개봉 잔여 ${g.openQty.toLocaleString('ko-KR')}${g.unit} 포함`));
+    }
+  }
+  card.append(totals);
+  return card;
+}
+
 function renderRecords() {
   const list = $('#recordList');
   list.textContent = '';
   const recs = filteredRecords();
-  for (const r of recs) list.append(buildRecordCard(r));
+  const summary = state.recordView !== 'detail';
+  if (summary) {
+    for (const g of buildSummaryGroups(recs)) list.append(buildSummaryCard(g));
+  } else {
+    for (const r of recs) list.append(buildRecordCard(r));
+  }
   const empty = recs.length === 0;
   $('#recordEmpty').hidden = !empty;
   if (empty) {
@@ -1544,6 +1626,11 @@ function renderRecords() {
   }
   $$('.filter-chip').forEach((b) => {
     const on = b.dataset.filter === state.filter;
+    b.classList.toggle('is-active', on);
+    b.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  $$('#recordViewToggle .rv-btn').forEach((b) => {
+    const on = (b.dataset.recordView === 'detail') === !summary;
     b.classList.toggle('is-active', on);
     b.setAttribute('aria-selected', on ? 'true' : 'false');
   });
@@ -1811,9 +1898,26 @@ function bindEvents() {
         const it = getItem(sState.replaceId);
         sState.replaceId = null;
         if (it) {
+          // v2.5: 약품을 바꿔도 가로×세로×높이·빈자리·개봉 잔여 같은 수량은 그대로 두고,
+          //       품명·보험코드·단위·규격만 새 약품에 맞게 갱신합니다.
+          const prevDrug = it.drug || {};
+          const prevSpec = String(it.specText || '').trim();
+          const prevDefaultSpec = String(prevDrug.specText || prevDrug.spec || '').trim();
+          const nextSpec = String(d.specText || d.spec || '').trim();
+          const nextUnit = String(d.unit || guessUnit(nextSpec));
+          const wasUnmatched = !!it.unmatched;
           it.drug = d;
-          if (!it.specText || it.unmatched) it.specText = d.specText || it.specText;
+          // 규격: 비어 있거나, 미매칭이거나, 이전 약품의 대표 규격을 그대로 쓰던 카드면
+          // 새 약품의 대표 규격으로 바꿉니다. 사용자가 직접 적은 규격은 단위만 맞춥니다.
+          if (nextSpec && (!prevSpec || wasUnmatched || prevSpec === prevDefaultSpec)) {
+            it.specText = nextSpec;
+          } else if (prevSpec && SIMPLE_UNITS.includes(nextUnit)) {
+            // '30캡슐'처럼 숫자+단위만 적힌 규격은 새 약품 단위로 맞춥니다 (30캡슐 → 30정)
+            const m = prevSpec.match(/^(\d[\d,]*)\s*(정|캡슐|포)$/);
+            if (m && m[2] !== nextUnit) it.specText = `${m[1]}${nextUnit}`;
+          }
           it.unmatched = false;
+          it.manualConfirmed = true; // 사용자가 직접 고른 약품이므로 '확인 필요' 경고는 내립니다
           it.overlapMerged = null;
           it.overlapWith = null;
           refreshAllOverlaps();
@@ -1837,6 +1941,12 @@ function bindEvents() {
   $('#shelfSaveBtn').addEventListener('click', saveShelfRecords);
 
   // ---- 재고장 기록 ----
+  $('#recordViewToggle').addEventListener('click', (ev) => {
+    const b = ev.target.closest('.rv-btn');
+    if (!b) return;
+    state.recordView = b.dataset.recordView === 'detail' ? 'detail' : 'summary';
+    renderRecords();
+  });
   $('#recordFilters').addEventListener('click', (ev) => {
     const b = ev.target.closest('.filter-chip');
     if (!b) return;

@@ -207,6 +207,11 @@
         <p class="hint">추후 Pmplus20 대조와 재고 장부(inventory_core)에 그대로 넣을 수 있는 형식이에요.</p>
       </div>
 
+      <div class="record-view-toggle" id="recordViewToggle" role="tablist" aria-label="기록 보기 방식">
+        <button type="button" class="rv-btn is-active" data-record-view="summary" role="tab" aria-selected="true">품목별 합계</button>
+        <button type="button" class="rv-btn" data-record-view="detail" role="tab" aria-selected="false">개별 기록</button>
+      </div>
+
       <div class="filter-row" id="recordFilters" role="tablist" aria-label="기록 거르기">
         <button type="button" class="filter-chip is-active" data-filter="all" role="tab" aria-selected="true">전체 <b id="filterCountAll">0</b></button>
         <button type="button" class="filter-chip" data-filter="pill" role="tab" aria-selected="false">알약 카운터 <b id="filterCountPill">0</b></button>
