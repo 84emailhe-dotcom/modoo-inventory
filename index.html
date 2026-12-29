@@ -209,6 +209,7 @@
         </div>
         <p class="hint" id="syncHint"></p>
         <p class="sync-pending" id="syncPending" hidden></p>
+        <p class="sync-pending sync-item-errors" id="syncItemErrors" hidden></p>
         <div class="sync-code-row" id="syncCodeRow" hidden>
           <input type="password" id="syncCodeInput" class="input" placeholder="약국 코드" autocomplete="off" enterkeyhint="done" aria-label="약국 코드">
           <button type="button" class="btn btn-outline btn-mid" id="syncCodeBtn">연결</button>
@@ -264,6 +265,7 @@
 </div>
 
 <!-- v2.9 · 알약 카운터 기본값 = 정밀 AI (Kaggle YOLO11s FP16 19.06MB · 2×2 타일 · ONNX Runtime Web WASM, 로컬 assets/ai 지연 로드 + Cache API 보관) · 실패 시 Canvas 자동 폴백 · 정밀 AI/빠른 기본 전환 -->
+<!-- v2.9.1 · 공용 연결 🟢↔🔴 깜빡임 수정: PATCH 에 kind(권한 없는 컬럼) 제외 · 개별 항목 401/403/42501 은 코드 재확인 뒤에만 🔴 · 항목별 원인 표시·백오프 -->
 <!-- v2.8.2 · 알약 카운터: 흰색 타원형·분할선 정제 1알=1점 보정 · ATC 카세트 리필 메모(영점) UI 제거 -->
 <!-- v2.8.1 · 재고장 기록 수정 바텀시트 (기존 id 그대로 저장 · 촬영 시각 보존) -->
 <div class="sheet-backdrop" id="editSheet" hidden>

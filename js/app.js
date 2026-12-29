@@ -3392,6 +3392,7 @@ function renderSyncCard(st) {
   const text = $('#syncStatusText');
   const hint = $('#syncHint');
   const pending = $('#syncPending');
+  const itemErrEl = $('#syncItemErrors');
   const codeRow = $('#syncCodeRow');
   const msg = $('#syncCodeMsg');
   const refreshBtn = $('#syncRefreshBtn');
@@ -3402,6 +3403,7 @@ function renderSyncCard(st) {
   dot.className = 'sync-dot';
   refreshBtn.hidden = true;
   changeBtn.hidden = true;
+  if (itemErrEl) { itemErrEl.hidden = true; itemErrEl.textContent = ''; }
 
   if (s.mode === 'unconfigured') {
     dot.classList.add('off');
@@ -3432,6 +3434,11 @@ function renderSyncCard(st) {
       dot.classList.add('warn');
       text.textContent = '오프라인 — 이 기기에 저장 중';
       hint.textContent = '인터넷이 연결되면 자동으로 공용 재고장과 맞춰요.';
+    } else if (errCode === 'item-error') {
+      // 연결(🟢)은 그대로 — 개별 항목이 서버에 거부된 원인만 따로 보여 줍니다 (예전처럼 🔴 로 뒤집어 깜빡이지 않음)
+      dot.classList.add('ok');
+      text.textContent = '공용 재고장 연결됨';
+      hint.textContent = `다른 직원이 저장하면 자동으로 보여요 · 마지막 확인 ${s.lastSyncAt ? fmtTime(s.lastSyncAt) : '—'}`;
     } else if (errCode) {
       dot.classList.add('err');
       text.textContent = '공용 연결에 문제가 있어요';
@@ -3445,12 +3452,22 @@ function renderSyncCard(st) {
     refreshBtn.hidden = false;
     changeBtn.hidden = false;
     msg.hidden = true;
+    // 못 올린 항목별 실제 원인 (약품명 · HTTP 코드 · 원인)
+    const itemErrs = Array.isArray(s.itemErrors) ? s.itemErrors : [];
+    if (itemErrEl && errCode === 'item-error' && itemErrs.length) {
+      const lines = itemErrs.slice(0, 3).map((e) => `• '${e.drugName}' — ${e.detail}`);
+      if (itemErrs.length > 3) lines.push(`• 외 ${itemErrs.length - 3}건`);
+      itemErrEl.textContent = `못 올린 원인\n${lines.join('\n')}`;
+      itemErrEl.hidden = false;
+    }
   }
 
   const pend = (s.pendingRecords || 0) + (s.tombstones || 0);
   if (pend > 0) {
     pending.hidden = false;
-    pending.textContent = `아직 못 올린 항목 ${pend}건 — 연결되면 자동으로 올라가요`;
+    pending.textContent = s.mode === 'remote'
+      ? `아직 못 올린 항목 ${pend}건 — 잠시 후 자동으로 다시 시도해요`
+      : `아직 못 올린 항목 ${pend}건 — 연결되면 자동으로 올라가요`;
   } else {
     pending.hidden = true;
   }

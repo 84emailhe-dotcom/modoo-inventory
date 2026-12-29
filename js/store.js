@@ -26,6 +26,8 @@ const TOMB_KEY = 'modoo_inv_tombstones_v1';
 const SYNC_META_KEY = 'modoo_inv_sync_meta_v1';
 const STAFF_KEY = 'modoo_inv_staff_v1';
 const AREAS_KEY = 'modoo_inv_areas_v1';
+// 항목별 업로드 실패 기록·재시도 백오프 (v2.9.1)
+const ITEM_ERR_KEY = 'modoo_inv_item_errors_v1';
 
 const CFG = INVENTORY_CONFIG || {};
 const SUPABASE_URL = String(CFG.supabaseUrl || '').trim().replace(/\/+$/, '');
@@ -171,36 +173,48 @@ function intOrNull(v) {
   return Number.isFinite(n) ? Math.round(n) : null;
 }
 
+function clampInt(v, min, max) {
+  const n = intOrNull(v);
+  if (n === null) return null;
+  if (min !== null && n < min) return min;
+  if (max !== null && n > max) return max;
+  return n;
+}
+
+// schema.sql 의 inventory_records CHECK 제약과 1:1로 맞춘 행 값 (넘치거나 비면 서버가 400/23514 로 거부합니다)
 export function recToRow(r) {
   const isPill = r.kind === 'pill';
   const isShelf = r.kind === 'shelf';
-  const thumb = r.thumb && /^data:image\//.test(String(r.thumb)) && String(r.thumb).length <= THUMB_MAX_CHARS
-    ? String(r.thumb) : null;
+  const thumbRaw = r.thumb ? String(r.thumb) : '';
+  const thumb = /^data:image\//.test(thumbRaw) && thumbRaw.length >= 22 && thumbRaw.length <= THUMB_MAX_CHARS
+    ? thumbRaw : null;
+  const nameRaw = String(r.drugName || '').trim();
+  const nowIso = new Date().toISOString();
   const row = {
-    id: String(r.id).slice(0, 64),
+    id: String(r.id || '').slice(0, 64),
     kind: isPill ? 'pill' : 'shelf',
     group_id: r.groupId ? String(r.groupId).slice(0, 64) : null,
     drug_code: String(r.drugCode || '').slice(0, 24),
-    drug_name: String(r.drugName || '(약품명 없음)').slice(0, 120),
+    drug_name: (nameRaw || '(약품명 없음)').slice(0, 120),
     spec: String(r.spec || '').slice(0, 80),
-    qty: isPill ? (intOrNull(r.qty) ?? 0) : null,
-    detected_qty: isPill ? intOrNull(r.detectedQty) : null,
+    qty: isPill ? (clampInt(r.qty, 0, 1000000) ?? 0) : null,
+    detected_qty: isPill ? clampInt(r.detectedQty, 0, 1000000) : null,
     opened: isPill ? !!r.opened : null,
-    width: isShelf ? (intOrNull(r.width) ?? 1) : null,
-    depth: isShelf ? (intOrNull(r.depth) ?? 1) : null,
-    height: isShelf ? (intOrNull(r.height) ?? 1) : null,
+    width: isShelf ? clampInt(r.width, 1, 99) : null,
+    depth: isShelf ? clampInt(r.depth, 1, 99) : null,
+    height: isShelf ? clampInt(r.height, 1, 99) : null,
     empty: isShelf ? Math.max(0, intOrNull(r.empty) ?? 0) : 0,
-    full_bottles: isShelf ? intOrNull(r.fullBottles) : null,
+    full_bottles: isShelf ? clampInt(r.fullBottles, 0, null) : null,
     open_qty: isShelf ? Math.max(0, intOrNull(r.openQty) ?? 0) : 0,
-    unit: String(r.unit || '정').slice(0, 10),
-    pack_size: isShelf ? intOrNull(r.packSize) : null,
-    total_qty: isShelf ? intOrNull(r.totalQty) : null,
+    unit: String(r.unit || '정').slice(0, 10) || '정',
+    pack_size: isShelf ? (() => { const v = intOrNull(r.packSize); return v !== null && v > 0 ? v : null; })() : null,
+    total_qty: isShelf ? clampInt(r.totalQty, 0, null) : null,
     zero_state: (r.zeroState === 'ok' || r.zeroState === 'hold') ? r.zeroState : null,
     staff: String(r.staff || '').slice(0, 40),
     area: String(r.area || '').slice(0, 80),
-    taken_at: isoOr(r.takenAt, new Date().toISOString()),
+    taken_at: isoOr(r.takenAt, nowIso),
     taken_source: r.takenSource === 'exif' ? 'exif' : 'now',
-    saved_at: isoOr(r.savedAt, new Date().toISOString()),
+    saved_at: isoOr(r.savedAt, nowIso),
     note: String(r.note || '').slice(0, 300),
     thumb_data: thumb,
   };
@@ -214,6 +228,19 @@ export function recToRow(r) {
     if (row.pack_size !== null && row.pack_size <= 0) row.pack_size = null;
   }
   return row;
+}
+
+// schema.sql 의 UPDATE 컬럼 권한에서 뺀 칸들 (id · kind · created_at).
+//  · 예전 PATCH 는 kind 를 함께 보냈는데 UPDATE 권한이 없어서, 약국 코드가 맞아도
+//    42501(권한 거부)이 나고 앱이 그것을 '약국 코드가 맞지 않아요'로 오인했습니다.
+//  · 그 결과 10초마다 🟢 연결됨 ↔ 🔴 약국 코드가 맞지 않아요 로 깜빡였습니다.
+export const NON_UPDATABLE_COLS = ['id', 'kind', 'created_at'];
+export function rowToPatch(row) {
+  const patch = {};
+  for (const k of Object.keys(row)) {
+    if (NON_UPDATABLE_COLS.indexOf(k) === -1) patch[k] = row[k];
+  }
+  return patch;
 }
 
 export function rowToRec(row) {
@@ -268,7 +295,53 @@ function classifyError(status, data) {
   if (status === 409 || code === '23505') return 'duplicate';
   if (code === 'PGRST202' || /could not find the function/i.test(msg)) return 'no-table';
   if (status === 404) return 'not-found';
+  if (code === '23514' || code === '23502' || code === '23503' || code === '22P02') return 'invalid';
   return 'error';
+}
+
+function httpStatusOf(err) {
+  return err && typeof err.status === 'number' ? err.status : null;
+}
+function dbCodeOf(err) {
+  const d = err && err.data;
+  return (d && typeof d === 'object' && d.code) ? String(d.code) : '';
+}
+function dbMessageOf(err) {
+  const d = err && err.data;
+  if (!d) return '';
+  if (typeof d === 'string') return d.replace(/\s+/g, ' ').trim().slice(0, 140);
+  const m = d.message || d.msg || d.error_description || d.error || d.details || d.hint || '';
+  return String(m).replace(/\s+/g, ' ').trim().slice(0, 140);
+}
+function technicalTag(err) {
+  const parts = [];
+  const st = httpStatusOf(err);
+  if (st) parts.push(`HTTP ${st}`);
+  const dc = dbCodeOf(err);
+  if (dc) parts.push(dc);
+  const dm = dbMessageOf(err);
+  if (dm && dm.length <= 90) parts.push(dm);
+  return parts.length ? ` (${parts.join(' · ')})` : '';
+}
+
+/** 개별 항목 실패의 사람이 읽는 원인 + HTTP·DB 오류 코드 (진단 문구) */
+export function describeItemError(err) {
+  const code = err && err.code;
+  const dc = dbCodeOf(err);
+  const tag = technicalTag(err);
+  if (code === 'offline') return '오프라인이라 아직 못 올렸어요';
+  if (code === 'too-big') return `사진 용량이 커서 서버가 받지 않았어요${tag}`;
+  if (code === 'duplicate') return `같은 번호의 기록이 서버에 이미 있어요${tag}`;
+  if (code === 'no-table') return `공용 재고장 테이블을 찾지 못했어요${tag}`;
+  if (code === 'invalid') return `서버 규칙에 맞지 않는 값이에요${tag}`;
+  if (code === 'bad-code') {
+    if (dc === '42501' || /permission denied/i.test(dbMessageOf(err))) {
+      return `서버가 이 기록의 저장 권한을 거부했어요${tag}`;
+    }
+    return `서버가 요청을 거부했어요${tag}`;
+  }
+  if (httpStatusOf(err)) return `서버가 오류를 돌려줬어요${tag}`;
+  return '공용 연결에 문제가 생겼어요';
 }
 
 async function rest(method, path, { body, prefer, code, timeoutMs = 15000 } = {}) {
@@ -336,6 +409,7 @@ const syncState = {
   lastSyncAt: null,
   pendingRecords: 0,
   tombstones: getTombstones().length,
+  itemErrors: [],     // 못 올린 항목별 진단 [{ id, drugName, detail, status, dbCode, attempts, at, nextRetryAt }]
   error: null,        // { code, message } | null
 };
 
@@ -374,12 +448,23 @@ export function getSyncStatus() {
 
 async function refreshPendingCount() {
   let pend = 0;
+  const pendingIds = new Set();
   try {
     const all = await idbAll();
-    for (const r of all) if (r._sync === 'pending') pend++;
+    for (const r of all) if (r._sync === 'pending') { pend++; pendingIds.add(r.id); }
   } catch (_) {}
   syncState.pendingRecords = pend;
   syncState.tombstones = getTombstones().length;
+  const tombIds = new Set(getTombstones().map((t) => t.id));
+  const keep = (e) => (e.kind === 'tombstone' ? tombIds.has(e.id) : pendingIds.has(e.id));
+  syncState.itemErrors = currentItemErrors().filter(keep);
+  // 더 이상 대기 중이 아닌 항목의 실패 기록은 정리
+  const m = getItemErrorMap();
+  let touched = false;
+  for (const k of Object.keys(m)) {
+    if (m[k] && !keep(m[k])) { delete m[k]; touched = true; }
+  }
+  if (touched) saveItemErrorMap(m);
 }
 
 // ---------- 워터마크(마지막 서버 updated_at) ----------
@@ -412,6 +497,74 @@ function addTombstone(id, at) {
   syncState.tombstones = l.length;
 }
 
+// ---------- 항목별 실패 기록 · 재시도 백오프 (v2.9.1) ----------
+//  · 실패한 항목 하나 때문에 다른 항목까지 막히지 않게 하고, 같은 항목을 10초마다
+//    무한 재시도하지 않도록 항목별로 30초 → 60초 → 120초 → 최대 5분 쉬어 갑니다.
+//  · 수동 새로고침(지금 새로고침)은 백오프를 무시하고 바로 다시 시도합니다.
+function getItemErrorMap() {
+  try {
+    const j = JSON.parse(localStorage.getItem(ITEM_ERR_KEY) || '{}');
+    return (j && typeof j === 'object' && !Array.isArray(j)) ? j : {};
+  } catch (_) { return {}; }
+}
+function saveItemErrorMap(map) {
+  try { localStorage.setItem(ITEM_ERR_KEY, JSON.stringify(map)); } catch (_) {}
+}
+function clearItemError(id) {
+  const m = getItemErrorMap();
+  if (Object.prototype.hasOwnProperty.call(m, id)) { delete m[id]; saveItemErrorMap(m); }
+}
+function clearItemErrorsByCode(code) {
+  const m = getItemErrorMap();
+  let touched = false;
+  for (const k of Object.keys(m)) {
+    if (m[k] && m[k].code === code) { delete m[k]; touched = true; }
+  }
+  if (touched) saveItemErrorMap(m);
+}
+const ITEM_BACKOFF_BASE_MS = 30 * 1000;
+const ITEM_BACKOFF_MAX_MS = 5 * 60 * 1000;
+function recordItemError(recLike, err) {
+  const m = getItemErrorMap();
+  const prev = m[recLike.id] || null;
+  const attempts = ((prev && Number(prev.attempts)) || 0) + 1;
+  const delay = Math.min(ITEM_BACKOFF_MAX_MS, ITEM_BACKOFF_BASE_MS * Math.pow(2, Math.min(attempts - 1, 4)));
+  const entry = {
+    id: recLike.id,
+    drugName: String(recLike.drugName || '(약품명 없음)').slice(0, 60),
+    kind: recLike.kind || '',
+    code: (err && err.code) || 'error',
+    status: httpStatusOf(err),
+    dbCode: dbCodeOf(err),
+    dbMessage: dbMessageOf(err),
+    detail: describeItemError(err),
+    attempts,
+    at: new Date().toISOString(),
+    nextRetryAt: Date.now() + delay,
+  };
+  m[recLike.id] = entry;
+  saveItemErrorMap(m);
+  return entry;
+}
+function currentItemErrors() {
+  const m = getItemErrorMap();
+  return Object.values(m)
+    .filter((e) => e && e.id)
+    .sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')))
+    .slice(0, 8)
+    .map((e) => ({ ...e }));
+}
+function buildItemErrorSummary() {
+  const list = currentItemErrors();
+  if (!list.length) return null;
+  const first = list.find((e) => e.kind !== 'tombstone') || list[0];
+  const more = list.length > 1 ? ` 외 ${list.length - 1}건` : '';
+  if (first.kind === 'tombstone') {
+    return { code: 'item-error', message: `삭제한 기록을 서버에 반영하지 못했어요 — ${first.detail}${more}` };
+  }
+  return { code: 'item-error', message: `'${first.drugName}' 저장을 서버가 받지 않았어요 — ${first.detail}${more}` };
+}
+
 // ============================================================
 // 6. 밀어 올리기 · 당겨 오기
 // ============================================================
@@ -422,9 +575,10 @@ async function pushRecordOrThrow(rec) {
     out = await rest('POST', `/rest/v1/${TABLE}`, { body: row, prefer: 'return=representation' });
   } catch (err) {
     if (err.code === 'duplicate') {
-      // 이미 있는 id(오프라인 재전송 등) → 같은 행을 고쳐 씁니다 (id·created_at 은 못 바꿈)
-      const { id, ...patch } = row;
-      out = await rest('PATCH', `/rest/v1/${TABLE}?id=eq.${encodeURIComponent(id)}`, {
+      // 이미 있는 id(오프라인 재전송·기존 기록 수정 등) → 같은 행을 고쳐 씁니다.
+      //  · id·kind·created_at 은 UPDATE 컬럼 권한이 없어 PATCH 에 넣으면 42501 이 납니다 → 빼고 보냅니다.
+      const patch = rowToPatch(row);
+      out = await rest('PATCH', `/rest/v1/${TABLE}?id=eq.${encodeURIComponent(row.id)}`, {
         body: patch, prefer: 'return=representation',
       });
     } else {
@@ -456,35 +610,69 @@ function pushOnce(rec) {
   return p;
 }
 
-async function flushPending() {
+async function flushPending({ force = false } = {}) {
   const all = await idbAll();
   const pend = all.filter((r) => r._sync === 'pending')
     .sort((a, b) => String(a.savedAt || '').localeCompare(String(b.savedAt || '')));
+  const failed = [];
+  let uploaded = 0;
+  const now = Date.now();
   for (const rec of pend) {
-    await pushOnce(rec);
+    const info = getItemErrorMap()[rec.id];
+    if (!force && info && Number(info.nextRetryAt) > now) continue; // 백오프 중 — 이번 주기에는 건너뜀
+    try {
+      await pushOnce(rec);
+      clearItemError(rec.id);
+      uploaded++;
+    } catch (err) {
+      const c = err && err.code;
+      if (c === 'offline' || c === 'no-table') {
+        // 연결·테이블 문제는 항목 탓이 아니므로 항목 실패로 기록하지 않고 전체를 멈춥니다
+        failed.push({ rec, err, item: null });
+        break;
+      }
+      // 항목 하나가 거부돼도 나머지 항목은 계속 올립니다 (예전에는 첫 실패에서 전체 중단)
+      const entry = recordItemError(rec, err);
+      failed.push({ rec, err, item: entry });
+    }
   }
-  return pend.length;
+  return { total: pend.length, uploaded, failed };
 }
 
 async function flushTombstones() {
   const list = getTombstones();
-  if (!list.length) return 0;
+  if (!list.length) return { total: 0, uploaded: 0, failed: [] };
   const remain = [];
-  for (const t of list) {
+  const failed = [];
+  let uploaded = 0;
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i];
     try {
       await rest('PATCH', `/rest/v1/${TABLE}?id=eq.${encodeURIComponent(t.id)}`, {
         body: { deleted_at: t.at || new Date().toISOString() },
         prefer: 'return=representation',
         timeoutMs: 8000,
       });
+      clearItemError(t.id);
+      uploaded++;
     } catch (err) {
-      if (err.code === 'bad-code' || err.code === 'no-table') throw err;
+      const c = err && err.code;
       remain.push(t);
+      if (c === 'offline' || c === 'no-table') {
+        for (let j = i + 1; j < list.length; j++) remain.push(list[j]);
+        failed.push({ tomb: t, err, item: null });
+        break;
+      }
+      if (c === 'bad-code') {
+        const entry = recordItemError({ id: t.id, drugName: '(삭제 대기 기록)', kind: 'tombstone' }, err);
+        failed.push({ tomb: t, err, item: entry });
+      }
+      // 그 밖의 일시 오류는 예전처럼 다음 주기에 다시 시도
     }
   }
   saveTombstones(remain);
   syncState.tombstones = remain.length;
-  return list.length - remain.length;
+  return { total: list.length, uploaded, failed };
 }
 
 async function pullFull() {
@@ -588,7 +776,7 @@ export async function connectWithCode(rawCode) {
   return { ok: true };
 }
 
-async function syncTick() {
+async function syncTick(opts = {}) {
   if (inFlight) return;
   if (!isConfigured()) { emitStatus(); return; }
   if (!getAccessCode()) { syncState.codeSet = false; syncState.verified = false; emitStatus(); return; }
@@ -608,15 +796,81 @@ async function syncTick() {
       }
       emitStatus({ verified: true, mode: 'remote', error: null });
     }
-    await flushTombstones();
-    await flushPending();
-    const changed = await pullIncremental();
-    emitStatus({ lastSyncAt: new Date().toISOString(), error: null });
+
+    const tombRes = await flushTombstones();
+    const pendRes = await flushPending({ force: !!opts.force });
+
+    let pullErr = null;
+    let changed = 0;
+    try {
+      changed = await pullIncremental();
+    } catch (e2) {
+      pullErr = e2;
+    }
+
+    const allFailed = [...pendRes.failed, ...tombRes.failed];
+
+    // 1) 오프라인 · 테이블 없음 → 연결 상태 문제로 처리 (예전과 같음)
+    if (allFailed.some((f) => f.err && f.err.code === 'offline') || (pullErr && pullErr.code === 'offline')) {
+      const e = new Error('offline'); e.code = 'offline'; throw e;
+    }
+    const noTable = allFailed.find((f) => f.err && f.err.code === 'no-table') || (pullErr && pullErr.code === 'no-table' ? pullErr : null);
+    if (noTable) throw noTable;
+
+    // 2) 401/403/42501 은 '약국 코드가 틀렸다'일 수도 있지만, 코드는 맞는데
+    //    개별 항목의 권한·값 문제로 거부된 것일 수도 있습니다.
+    //    → 무조건 🔴 로 뒤집지 말고, 서버에 코드를 1회 재확인해서 '진짜 틀렸을 때만' 🔴.
+    const suspicious = [];
+    for (const f of allFailed) {
+      if (f.err && f.err.code === 'bad-code') suspicious.push(f.err);
+    }
+    if (pullErr && pullErr.code === 'bad-code') suspicious.push(pullErr);
+
+    if (suspicious.length) {
+      let confirmedBad = false;
+      let verifyErr = null;
+      try {
+        const ok = await verifyCodeRemote(getAccessCode());
+        confirmedBad = (ok === false);
+      } catch (ve) {
+        verifyErr = ve;
+      }
+      if (confirmedBad) {
+        // 진짜로 코드가 폐기·변경됨 → 그때만 🔴 '약국 코드가 맞지 않아요'
+        clearItemErrorsByCode('bad-code');
+        const e = new Error('bad-code'); e.code = 'bad-code';
+        e.status = suspicious[0].status; e.data = suspicious[0].data;
+        throw e;
+      }
+      if (verifyErr) {
+        if (verifyErr.code === 'no-table' || verifyErr.code === 'offline') throw verifyErr;
+        if (verifyErr.code === 'bad-code') {
+          const e = new Error('bad-code'); e.code = 'bad-code'; throw e;
+        }
+        // 코드 확인 자체가 실패(서버 일시 오류)하면 🔴 로 뒤집지 않고 진단만 남깁니다
+      }
+      // 코드는 유효함 → 🟢 연결 유지. 개별 항목 오류를 진단 문구로 보여 줍니다.
+      if (pullErr && pullErr.code === 'bad-code') {
+        err = { code: 'item-error', message: `공용 기록을 받아오지 못했어요 — ${describeItemError(pullErr)}` };
+      }
+    } else if (pullErr) {
+      err = { code: 'item-error', message: `공용 기록을 받아오지 못했어요 — ${describeItemError(pullErr)}` };
+    }
+
+    await refreshPendingCount().catch(() => {});
+
+    if (!err) err = buildItemErrorSummary();
+
+    if (!err) {
+      emitStatus({ lastSyncAt: new Date().toISOString(), error: null });
+    } else {
+      emitStatus({ error: err });
+    }
     if (changed > 0) emitChange();
   } catch (e) {
     err = { code: (e && e.code) || 'error', message: describeError(e) };
     if (err.code === 'bad-code' || err.code === 'no-table') {
-      emitStatus({ verified: false, mode: 'blocked' });
+      emitStatus({ verified: false, mode: 'blocked', error: err });
     }
   } finally {
     await refreshPendingCount().catch(() => {});
@@ -624,14 +878,15 @@ async function syncTick() {
     emitStatus({
       busy: false,
       error: err,
+      itemErrors: currentItemErrors(),
       online: (typeof navigator === 'undefined') ? true : navigator.onLine !== false,
     });
   }
 }
 
-/** 지금 한 번 맞추기 (수동 새로고침 버튼 · 테스트용) */
+/** 지금 한 번 맞추기 (수동 새로고침 버튼 · 테스트용) — 항목 백오프를 무시하고 바로 재시도 */
 export async function refreshNow() {
-  await syncTick();
+  await syncTick({ force: true });
   return getSyncStatus();
 }
 
@@ -679,12 +934,21 @@ export async function putRecord(rec) {
 
   try {
     await pushOnce(local);
+    clearItemError(local.id);
     await refreshPendingCount();
-    emitStatus({ error: null });
+    emitStatus({ error: buildItemErrorSummary(), itemErrors: currentItemErrors() });
     return { synced: true, pending: false };
   } catch (err) {
+    const c = err && err.code;
+    let errInfo;
+    if (c === 'offline' || c === 'no-table') {
+      errInfo = { code: c, message: describeError(err) };
+    } else {
+      const entry = recordItemError(local, err);
+      errInfo = { code: 'item-error', message: `'${entry.drugName}' 저장을 서버가 받지 않았어요 — ${entry.detail}` };
+    }
     await refreshPendingCount();
-    emitStatus({ error: { code: err.code || 'error', message: describeError(err) } });
+    emitStatus({ error: errInfo, itemErrors: currentItemErrors() });
     return { synced: false, pending: true };
   }
 }
@@ -713,12 +977,21 @@ export async function deleteRecord(id) {
     await rest('PATCH', `/rest/v1/${TABLE}?id=eq.${encodeURIComponent(id)}`, {
       body: { deleted_at: at }, prefer: 'return=representation',
     });
-    emitStatus({ error: null });
+    clearItemError(id);
+    emitStatus({ error: buildItemErrorSummary(), itemErrors: currentItemErrors() });
     return { synced: true };
   } catch (err) {
     addTombstone(id, at);
+    const c = err && err.code;
+    let errInfo;
+    if (c === 'offline' || c === 'no-table') {
+      errInfo = { code: c, message: describeError(err) };
+    } else {
+      const entry = recordItemError({ id, drugName: (rec && rec.drugName) || '(약품명 없음)', kind: 'tombstone' }, err);
+      errInfo = { code: 'item-error', message: `삭제를 서버가 받지 않았어요 — ${entry.detail}` };
+    }
     await refreshPendingCount().catch(() => {});
-    emitStatus({ error: { code: err.code || 'error', message: describeError(err) } });
+    emitStatus({ error: errInfo, itemErrors: currentItemErrors() });
     return { synced: false };
   }
 }

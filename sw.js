@@ -3,7 +3,8 @@
 // 네트워크 우선으로 새로 받고, 실패하면 캐시 사용.
 // v2.9: 정밀 AI 자산(assets/ai/ 약 34MB)은 install 프리캐시에서 제외하고,
 //       알약 카운터를 처음 실행할 때 js/ai_counter.js 가 캐시 `modoo-inventory-ai-v1` 에 지연 저장합니다.
-const CACHE = 'modoo-inventory-v15';
+// v2.9.1: 공용 연결 🟢↔🔴 깜빡임 근본 수정 (PATCH 에서 kind 제외 · 항목별 오류 격리/백오프/코드 재확인) · 캐시 v16
+const CACHE = 'modoo-inventory-v16';
 const AI_CACHE = 'modoo-inventory-ai-v1';
 
 const PRECACHE = [
